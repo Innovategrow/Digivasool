@@ -49,6 +49,8 @@ const COLLECTOR_TABS = [
   { to: '/collector/history',   icon: BookOpen,   labelKey: 'history' },
 ];
 
+const ROLE_BADGE = { OWNER: 'Owner', ADMIN: 'Admin', COLLECTOR: 'Collector', BORROWER: 'Borrower' };
+
 const HOME_FOR_ROLE = { admin: '/', collector: '/collector', borrower: '/my-loan' };
 
 const PAGE_TITLES = {
@@ -170,6 +172,8 @@ function MobileShell({ collectorMode = false }) {
   const titleKey = PAGE_TITLES[path]
     || (path.startsWith('/borrowers/') || path.startsWith('/collector/borrowers/') ? 'borrowers' : null);
   const pageTitle = titleKey ? t(titleKey) : t('appName');
+  // While an admin previews the collector flow, the badge says so instead of showing their real role
+  const roleBadge = collectorMode ? 'Collector' : (ROLE_BADGE[user?.member_role] || ROLE_BADGE[(user?.role || '').toUpperCase()] || '');
   const tabs = collectorMode ? COLLECTOR_TABS : ADMIN_TABS;
   const badgeCount = derived.unreadNotifications + accessRequests.length;
 
@@ -179,7 +183,9 @@ function MobileShell({ collectorMode = false }) {
         <div className="app-bar-brand"><Wallet size={16} /></div>
         <div className="app-bar-titles">
           <div className="app-bar-title">{pageTitle}</div>
-          <div className="app-bar-sub">{user?.organization?.name || t('appName')} · {bookName}</div>
+          <div className="app-bar-sub">{user?.organization?.name || t('appName')} · {bookName}
+            {roleBadge && <span style={{ marginLeft: 6, padding: '1px 7px', borderRadius: 999, fontSize: 10, fontWeight: 800, background: 'var(--surface-2)', border: '1px solid var(--border)' }}>{roleBadge}</span>}
+          </div>
         </div>
         <div className="app-bar-actions">
           {!collectorMode && (
