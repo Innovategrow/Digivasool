@@ -1,4 +1,12 @@
+"$schema" = "https://open-api.netlify.com/netlify.schema.json"
+
+[build]
+  base = "web"
+  command = "npm ci --include=dev && npm run build"
+  publish = "dist"
+
 [build.environment]
+  NODE_VERSION = "22"
   # Public backend URL (Render). If Render assigns a different subdomain than
   # "digivasool", update this to match and redeploy.
   VITE_API_BASE_URL = "https://digivasool.onrender.com"
