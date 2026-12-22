@@ -1,7 +1,7 @@
 # Render's free plan puts the API to sleep after ~15 idle minutes, making the next request take
-# 30-60s. Pinging the health check every 10 minutes keeps it awake.
-# Setup: GitHub repo > Settings > Secrets and variables > Actions > Variables > New variable
-#   BACKEND_URL = https://<your-service>.onrender.com
+# 30-60s. Pinging the health check every 10 minutes keeps it awake. This is a backup: GitHub often
+# runs scheduled jobs late, so the main keep-alive is an UptimeRobot monitor on the same URL.
+# Pings https://digivasool.onrender.com unless the repository variable BACKEND_URL overrides it.
 name: Keep API awake
 on:
   schedule:
@@ -10,7 +10,6 @@ on:
 
 jobs:
   ping:
-    if: vars.BACKEND_URL != ''
     runs-on: ubuntu-latest
     steps:
-      - run: curl -fsS --max-time 60 --retry 2 "${{ vars.BACKEND_URL }}/api/health"
+      - run: curl -fsS --max-time 60 --retry 2 "${{ vars.BACKEND_URL || 'https://digivasool.onrender.com' }}/api/health"

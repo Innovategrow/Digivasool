@@ -1,7 +1,7 @@
 import { useState, useEffect, useMemo, useRef } from 'react';
 import { ArrowLeft, Wallet, Banknote, Search, Filter, MapPin } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
-import { apiFetch, newIdempotencyKey, readError } from '../../utils/api';
+import { apiFetch, fetchList, newIdempotencyKey, readCachedList, readError } from '../../utils/api';
 import { useLanguage } from '../../context/LanguageContext';
 import { useAuth } from '../../context/AuthContext';
 import { useToast } from '../../components/Toast';
@@ -15,7 +15,7 @@ export default function CollectionEntry() {
     { value: 'location', icon: MapPin, label: t('byArea') },
     { value: 'newest',   icon: null,   label: t('newestFirst') },
   ];
-  const [loans, setLoans] = useState([]);
+  const [loans, setLoans] = useState(() => readCachedList('/api/loans/') || []);
   const [selectedLoan, setSelectedLoan] = useState(null);
   const [amount, setAmount] = useState('');
   const [paymentMethod, setPaymentMethod] = useState('Cash');
@@ -30,11 +30,10 @@ export default function CollectionEntry() {
   useEffect(() => { paymentKeyRef.current = null; }, [selectedLoan?.id, amount, paymentMethod]);
 
   useEffect(() => {
-    apiFetch('/api/loans/')
-      .then(res => (res.ok ? res.json() : []))
-      .then(data => setLoans(Array.isArray(data) ? data : []))
-      .catch(() => showToast('Could not load borrowers. Check your connection.', 'error'));
-  }, []);
+    fetchList('/api/loans/', 'Could not load borrowers.')
+      .then(setLoans)
+      .catch(err => showToast(err.message || 'Could not load borrowers. Check your connection.', 'error'));
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
   const processedLoans = useMemo(() => {
     let filtered = loans;
