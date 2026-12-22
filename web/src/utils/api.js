@@ -71,11 +71,26 @@ export async function readError(res, fallback = 'Something went wrong. Please tr
   }
 }
 
+const READ_TIMEOUT_MS = 70000;
+
 export async function apiFetch(path, options = {}) {
   const isFormData = typeof FormData !== 'undefined' && options.body instanceof FormData;
   const headers = { ...getAuthHeaders(), ...(options.headers || {}) };
   if (isFormData) delete headers['Content-Type']; // let the browser set the multipart boundary
-  const res = await fetch(`${API_BASE_URL}${path}`, { ...options, headers });
+  // Reads give up after 70s (longer than the free server's cold start) so a screen never loads forever.
+  // Writes are left alone: they carry idempotency keys and the person retries them deliberately.
+  const method = (options.method || 'GET').toUpperCase();
+  const ctrl = !options.signal && method === 'GET' && typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timer = ctrl ? setTimeout(() => ctrl.abort(), READ_TIMEOUT_MS) : null;
+  let res;
+  try {
+    res = await fetch(`${API_BASE_URL}${path}`, { ...options, headers, ...(ctrl ? { signal: ctrl.signal } : {}) });
+  } catch (err) {
+    if (ctrl?.signal.aborted) throw new Error('The server is taking too long to respond. Please check your internet and try again.');
+    throw new Error('Could not reach the server. Please check your internet and try again.', { cause: err });
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
   if (res.status === 401 && !path.startsWith('/api/auth/')) {
     // Session missing or expired — send the user back to the login screen.
     clearSession();

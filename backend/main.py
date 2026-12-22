@@ -40,6 +40,7 @@ from db import (
     append_reminders_db,
     get_admin_lendings_db,
     get_backend_name,
+    ping_database,
     get_dashboard_summary_db,
     get_db_client,
     load_file,
@@ -2231,11 +2232,11 @@ async def get_reminder_policy():
     }
 
 
-@app.get("/api/health")
+@app.api_route("/api/health", methods=["GET", "HEAD"])  # HEAD: uptime monitors (UptimeRobot) use it
 async def health():
     # Public (used by the keep-alive ping): nothing about backups or configuration. Admins get that from
     # /api/admin/sheet-backup.
-    return {"status": "ok", "storage": get_backend_name(),
+    return {"status": "ok", "storage": get_backend_name(), "db": await run_in_threadpool(ping_database),
             "commit": os.environ.get("RENDER_GIT_COMMIT", "")[:7], "cors_origins": len(_cors_origins)}
 
 

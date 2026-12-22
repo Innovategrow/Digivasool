@@ -723,6 +723,8 @@ export default function CollectPayment() {
         ))}
       </section>
 
+      {/* Keeps the last rows clear of the floating button below. */}
+      <div aria-hidden="true" style={{ height: 64 }} />
       <button className="collector-add-customer" type="button" onClick={() => navigate('/collector/borrowers')}>
         <Plus size={19} /> ADD CUSTOMER
       </button>

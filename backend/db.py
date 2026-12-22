@@ -303,7 +303,33 @@ class PostgresStore:
         import psycopg
 
         if self._conn is None or self._conn.closed:
-            self._conn = psycopg.connect(self.url, autocommit=True, prepare_threshold=None)
+            # Every request shares this one connection under self.lock, so a connection that hangs
+            # freezes the whole API. Supabase's pooler drops idle connections without notice;
+            # these limits make a dead socket fail in seconds (then _run reconnects and retries)
+            # instead of blocking for many minutes while every screen in the app keeps loading.
+            self._conn = psycopg.connect(
+                self.url, autocommit=True, prepare_threshold=None,
+                connect_timeout=10, keepalives=1, keepalives_idle=30, keepalives_interval=10,
+                keepalives_count=3, tcp_user_timeout=20000)
+            try:
+                self._conn.execute("SET statement_timeout = '25s'")
+            except psycopg.Error:
+                pass
+
+    def ping(self) -> bool:
+        """One cheap query, so Supabase sees real database activity (its free plan pauses idle projects)."""
+        with self.lock:
+            try:
+                self._ensure()
+                self._conn.execute("SELECT 1")
+                return True
+            except Exception:
+                try:
+                    self._conn.close()
+                except Exception:
+                    pass
+                self._conn = None
+                return False
 
     def _run(self, org: str, sql: str, params=(), fetch: Optional[str] = None):
         """Run one statement as APP_ROLE inside a transaction that carries the organisation context.
@@ -524,6 +550,12 @@ def load_file(path: str):
     """Return (bytes, content_type) for a stored upload, or None."""
     store = _store("finance")
     return store.get_file(get_current_org(), path) if isinstance(store, PostgresStore) else None
+
+
+def ping_database() -> bool:
+    """True if the database answered a trivial query (SQLite is local, so always True)."""
+    pg = _raw_stores.get("_postgres")
+    return pg.ping() if pg is not None else True
 
 
 def get_backend_name() -> str:

@@ -217,7 +217,12 @@ def test_proof_uploads_accept_only_images_and_pdfs_and_are_served_nosniff(api):
 
 def test_health_reveals_no_configuration(api):
     r = api.c.get("/api/health")
-    assert r.status_code == 200 and set(r.json()) == {"status", "storage"}
+    body = r.json()
+    assert r.status_code == 200 and set(body) <= {"status", "storage", "db", "commit", "cors_origins"}
+    # Only a flag, a short hash and a count: never URLs, secrets or origin lists.
+    assert isinstance(body.get("db"), bool) and isinstance(body.get("cors_origins"), int)
+    # Uptime monitors check with HEAD; a 405 would show the API as down.
+    assert api.c.head("/api/health").status_code == 200
 
 
 def test_client_ip_uses_the_address_added_by_our_own_proxy(api, monkeypatch):
