@@ -1,7 +1,8 @@
 import { useState, useEffect } from 'react';
 import { useAuth } from '../../context/AuthContext';
 import { useLanguage } from '../../context/LanguageContext';
-import { apiFetch } from '../../utils/api';
+import { apiFetch, fetchList, readCachedList } from '../../utils/api';
+import { useToast } from '../../components/Toast';
 import { ClipboardList, Banknote, Smartphone, Calendar, Pencil, Trash2, X, Check } from 'lucide-react';
 
 function localDateInputValue(dateValue) {
@@ -22,18 +23,19 @@ function paymentDateIso(dateValue) {
 export default function CollectorHistory() {
   const { user } = useAuth();
   const { t } = useLanguage();
-  const [payments, setPayments] = useState([]);
-  const [loading, setLoading] = useState(true);
+  const { showToast } = useToast();
+  // Admins see every collector's payments; collectors only their own
+  const listPath = user.role === 'admin' ? '/api/collector/payments' : `/api/collector/payments?collector_name=${encodeURIComponent(user.name)}`;
+  const [payments, setPayments] = useState(() => readCachedList(listPath) || []);
+  const [loading, setLoading] = useState(() => !readCachedList(listPath));
   const [editingPayment, setEditingPayment] = useState(null);
 
   useEffect(() => {
-    // Admins see every collector's payments; collectors only their own
-    apiFetch(user.role === 'admin' ? '/api/collector/payments' : `/api/collector/payments?collector_name=${encodeURIComponent(user.name)}`)
-      .then(r => r.json())
-      .then(data => setPayments(Array.isArray(data) ? data : []))
-      .catch(console.error)
+    fetchList(listPath, 'Could not load payments.')
+      .then(setPayments)
+      .catch(err => showToast(err.message, 'error'))
       .finally(() => setLoading(false));
-  }, [user.name, user.role]);
+  }, [listPath]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const totalCollected = payments.reduce((s, p) => s + p.amount, 0);
 

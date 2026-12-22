@@ -91,7 +91,7 @@ service.
    `render.yaml`. Fill in `ADMIN_USERS`, `COLLECTOR_USERS`,
    `ADMIN_SECRET_KEYWORD`, `ADMIN_WHATSAPP` with the same values you use in
    `backend/.env` (these are marked `sync: false` so they're never committed).
-   Deploy — Render gives you a URL like `https://digivasool-api.onrender.com`.
+   Deploy — Render gives you a URL like `https://digivasool.onrender.com`.
 2. On Netlify: the site's `web/netlify.toml` already sets
    `VITE_API_BASE_URL` to that Render URL. If Render assigns a different
    subdomain, update that value and push — Netlify rebuilds automatically.

@@ -1,20 +1,21 @@
 import { useState, useEffect } from 'react';
 import { ArrowLeft, BookOpen, Clock, CheckCircle2 } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
-import { apiFetch } from '../../utils/api';
+import { fetchList, readCachedList } from '../../utils/api';
+import { useToast } from '../../components/Toast';
 import { useLanguage } from '../../context/LanguageContext';
 
 export default function Transactions() {
   const navigate = useNavigate();
   const { t } = useLanguage();
-  const [loans, setLoans] = useState([]);
+  const { showToast } = useToast();
+  const [loans, setLoans] = useState(() => readCachedList('/api/loans/') || []);
 
   useEffect(() => {
-    apiFetch('/api/loans/')
-      .then(res => res.json())
-      .then(data => setLoans(data))
-      .catch(err => console.error(err));
-  }, []);
+    fetchList('/api/loans/', 'Could not load borrowers.')
+      .then(setLoans)
+      .catch(err => showToast(err.message, 'error'));
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
   return (
     <div className="screen-container pt-4">

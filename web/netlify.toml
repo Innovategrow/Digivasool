@@ -1,7 +1,7 @@
 [build.environment]
   # Public backend URL (Render). If Render assigns a different subdomain than
-  # "digivasool-api", update this to match and redeploy.
-  VITE_API_BASE_URL = "https://digivasool-api.onrender.com"
+  # "digivasool", update this to match and redeploy.
+  VITE_API_BASE_URL = "https://digivasool.onrender.com"
 
 [[redirects]]
   from = "/*"

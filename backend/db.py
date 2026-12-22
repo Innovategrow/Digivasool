@@ -270,18 +270,23 @@ class PostgresStore:
     row-level security rejects any row of another organisation even if a filter were missed.
     """
 
-    def __init__(self, url: str):
+    def __init__(self, url: str, pool_size: Optional[int] = None):
         self.url = url
-        self.lock = threading.RLock()
-        self._conn = None
-        self._ensure()
-        with self.lock:
-            has_table = self._conn.execute("SELECT to_regclass('public.documents')").fetchone()[0] is not None
+        # A small pool instead of one shared connection, so requests run side by side instead of
+        # queueing behind each other. Keep it below the Supabase pooler's per-database limit.
+        self.pool_size = max(1, pool_size or int(os.environ.get("DB_POOL_SIZE", "5")))
+        self._slots = threading.BoundedSemaphore(self.pool_size)
+        self._idle: List[Any] = []
+        self._idle_lock = threading.Lock()
+        conn = self._acquire()
+        broken = True
+        try:
+            has_table = conn.execute("SELECT to_regclass('public.documents')").fetchone()[0] is not None
             if not has_table:
                 from migrations import runner  # fresh install: create the multi-tenant schema directly
-                runner.create_fresh_schema(self._conn)
+                runner.create_fresh_schema(conn)
             else:
-                has_org = self._conn.execute(
+                has_org = conn.execute(
                     "SELECT 1 FROM information_schema.columns WHERE table_name='documents' AND column_name='org_id'"
                 ).fetchone()
                 if not has_org:
@@ -289,47 +294,87 @@ class PostgresStore:
                         "The database has not been migrated to multi-tenant yet. Take a backup, then run "
                         "`python scripts/migrate_multitenant.py apply` (see docs/MULTI_TENANT_MIGRATION.md) "
                         "before starting this version.")
-                self._ensure_rls_ready()
+                self._ensure_rls_ready(conn)
+            broken = False
+        finally:
+            self._release(conn, broken)
 
-    def _ensure_rls_ready(self):
-        row = self._conn.execute(
+    @staticmethod
+    def _ensure_rls_ready(conn):
+        row = conn.execute(
             "SELECT relrowsecurity FROM pg_class WHERE oid = to_regclass('public.documents')").fetchone()
         if not row or not row[0]:
             raise RuntimeError("Row-level security is not enabled on documents; run the multi-tenant migration.")
-        if not self._conn.execute("SELECT 1 FROM pg_roles WHERE rolname=%s", (APP_ROLE,)).fetchone():
+        if not conn.execute("SELECT 1 FROM pg_roles WHERE rolname=%s", (APP_ROLE,)).fetchone():
             raise RuntimeError(f"Database role {APP_ROLE} is missing; run the multi-tenant migration.")
 
-    def _ensure(self):
+    def _connect(self):
         import psycopg
 
-        if self._conn is None or self._conn.closed:
-            # Every request shares this one connection under self.lock, so a connection that hangs
-            # freezes the whole API. Supabase's pooler drops idle connections without notice;
-            # these limits make a dead socket fail in seconds (then _run reconnects and retries)
-            # instead of blocking for many minutes while every screen in the app keeps loading.
-            self._conn = psycopg.connect(
-                self.url, autocommit=True, prepare_threshold=None,
-                connect_timeout=10, keepalives=1, keepalives_idle=30, keepalives_interval=10,
-                keepalives_count=3, tcp_user_timeout=20000)
+        # Supabase's pooler drops idle connections without notice; these limits make a dead socket
+        # fail in seconds (then _run reconnects and retries) instead of blocking for many minutes.
+        conn = psycopg.connect(
+            self.url, autocommit=True, prepare_threshold=None,
+            connect_timeout=10, keepalives=1, keepalives_idle=30, keepalives_interval=10,
+            keepalives_count=3, tcp_user_timeout=20000)
+        try:
+            conn.execute("SET statement_timeout = '25s'")
+        except psycopg.Error:
+            pass
+        return conn
+
+    def _acquire(self):
+        """Take a connection from the pool (opening one if none is idle). Waits at most 30s for a free slot."""
+        if not self._slots.acquire(timeout=30):
+            raise RuntimeError("The database is busy. Please try again.")
+        try:
+            with self._idle_lock:
+                while self._idle:
+                    conn = self._idle.pop()
+                    if not conn.closed:
+                        return conn
+            return self._connect()
+        except BaseException:
+            self._slots.release()
+            raise
+
+    def _release(self, conn, broken: bool = False):
+        try:
+            if broken or conn is None or conn.closed:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+            else:
+                with self._idle_lock:
+                    self._idle.append(conn)
+        finally:
+            self._slots.release()
+
+    def _discard_idle(self):
+        with self._idle_lock:
+            stale, self._idle = self._idle, []
+        for conn in stale:
             try:
-                self._conn.execute("SET statement_timeout = '25s'")
-            except psycopg.Error:
+                conn.close()
+            except Exception:
                 pass
 
     def ping(self) -> bool:
         """One cheap query, so Supabase sees real database activity (its free plan pauses idle projects)."""
-        with self.lock:
-            try:
-                self._ensure()
-                self._conn.execute("SELECT 1")
-                return True
-            except Exception:
-                try:
-                    self._conn.close()
-                except Exception:
-                    pass
-                self._conn = None
-                return False
+        try:
+            conn = self._acquire()
+        except Exception:
+            return False
+        try:
+            conn.execute("SELECT 1")
+        except Exception:
+            self._release(conn, broken=True)
+            self._discard_idle()
+            return False
+        self._release(conn)
+        return True
 
     def _run(self, org: str, sql: str, params=(), fetch: Optional[str] = None):
         """Run one statement as APP_ROLE inside a transaction that carries the organisation context.
@@ -338,29 +383,37 @@ class PostgresStore:
 
         if not org:
             raise OrgContextError("No organisation selected for this request")
-        with self.lock:
-            for attempt in (0, 1):
-                try:
-                    self._ensure()
-                    with self._conn.transaction():
-                        # set_config(..., true) = transaction-local: nothing leaks into the next request
-                        # that reuses this pooled connection.
-                        self._conn.execute(
-                            "SELECT set_config('role', %s, true), set_config('app.org_id', %s, true)", (APP_ROLE, org))
-                        cur = self._conn.execute(sql, params)
-                        if fetch == "one":
-                            return cur.fetchone()
-                        if fetch == "all":
-                            return cur.fetchall()
-                        return cur.rowcount
-                except psycopg.OperationalError:
-                    try:
-                        self._conn.close()
-                    except Exception:
-                        pass
-                    self._conn = None
-                    if attempt:
-                        raise
+        for attempt in (0, 1):
+            conn = self._acquire()
+            try:
+                with conn.transaction():
+                    # set_config(..., true) = transaction-local: nothing leaks into the next request
+                    # that reuses this pooled connection.
+                    conn.execute(
+                        "SELECT set_config('role', %s, true), set_config('app.org_id', %s, true)", (APP_ROLE, org))
+                    cur = conn.execute(sql, params)
+                    if fetch == "one":
+                        result = cur.fetchone()
+                    elif fetch == "all":
+                        result = cur.fetchall()
+                    else:
+                        result = cur.rowcount
+            except psycopg.OperationalError:
+                self._release(conn, broken=True)
+                # When the pooler drops one idle connection it has usually dropped them all:
+                # discard the rest so the retry opens a fresh connection.
+                self._discard_idle()
+                if attempt:
+                    raise
+                continue
+            except BaseException:
+                # Anything else (bad SQL, RLS refusal): the transaction rolled back; the connection is
+                # reusable only if it is idle again.
+                ok = not conn.closed and conn.info.transaction_status == psycopg.pq.TransactionStatus.IDLE
+                self._release(conn, broken=not ok)
+                raise
+            self._release(conn)
+            return result
 
     def collection(self, name: str, org: Optional[str] = None) -> _Collection:
         return _Collection(self, org or get_current_org(), name)

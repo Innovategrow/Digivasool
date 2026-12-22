@@ -8,7 +8,7 @@ import {
   MessageSquare, Languages, Hash, ExternalLink, CheckCircle2, Search,
   FileDown, ArrowUpDown, Eye, Trash2, Pencil, MoreVertical, ArrowLeft, History, Store, UserCheck,
 } from 'lucide-react';
-import { apiFetch, newIdempotencyKey, readError } from '../../utils/api';
+import { apiFetch, fetchList, newIdempotencyKey, readCachedList, readError, writeCachedList } from '../../utils/api';
 import { API_BASE_URL } from '../../config';
 import { useAuth } from '../../context/AuthContext';
 import { useLanguage } from '../../context/LanguageContext';
@@ -790,11 +790,13 @@ export default function Members({ readOnly = false, basePath = '/borrowers' }) {
     { value: 'location', label: t('byArea') },
   ];
   const canManage = !readOnly && user?.role === 'admin';
-  const [loans, setLoans] = useState([]);
+  // Open with the last saved list (if any) and refresh it in the background.
+  const [cachedLoans] = useState(() => readCachedList('/api/loans/'));
+  const [loans, setLoans] = useState(() => cachedLoans || []);
   // Deep link: /borrowers?add=1 opens the Add Borrower form
   const [showModal, setShowModal] = useState(() => canManage && searchParams.get('add') === '1');
   const [loading, setLoading] = useState(false);
-  const [dataLoading, setDataLoading] = useState(true);
+  const [dataLoading, setDataLoading] = useState(() => !cachedLoans);
   const [loadError, setLoadError] = useState('');
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState('all');
@@ -943,15 +945,21 @@ export default function Members({ readOnly = false, basePath = '/borrowers' }) {
   const [disburseResult, setDisburseResult] = useState(null);
 
   useEffect(() => {
-    apiFetch('/api/loans/')
-      .then(async res => {
-        if (!res.ok) throw new Error(await readError(res, 'Could not load borrowers.'));
-        return res.json();
+    fetchList('/api/loans/', 'Could not load borrowers.')
+      .then(rows => { setLoans(rows); setLoadError(''); })
+      .catch(err => {
+        const message = err.message || 'Could not load borrowers. Check your connection.';
+        // With a saved list on screen, keep showing it and just say it could not be refreshed.
+        if (cachedLoans) showToast(`Showing saved data. ${message}`, 'error');
+        else setLoadError(message);
       })
-      .then(data => setLoans(Array.isArray(data) ? data : []))
-      .catch(err => setLoadError(err.message || 'Could not load borrowers. Check your connection.'))
       .finally(() => setDataLoading(false));
-  }, []);
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Keep the saved list in step with adds, edits and deletes made on this screen.
+  useEffect(() => {
+    if (!dataLoading && !loadError) writeCachedList('/api/loans/', loans);
+  }, [loans, dataLoading, loadError]);
 
   const set = (k, v) => setFormData(f => ({ ...f, [k]: v }));
   const field = (key) => ({ value: formData[key], onChange: e => set(key, e.target.value) });

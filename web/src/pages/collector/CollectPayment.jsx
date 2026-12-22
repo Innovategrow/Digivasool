@@ -3,7 +3,8 @@ import { useNavigate } from 'react-router-dom';
 import html2canvas from 'html2canvas';
 import jsPDF from 'jspdf';
 import { useAuth } from '../../context/AuthContext';
-import { apiFetch, newIdempotencyKey, readError } from '../../utils/api';
+import { useToast } from '../../components/Toast';
+import { apiFetch, fetchList, newIdempotencyKey, readCachedList, readError } from '../../utils/api';
 import { API_BASE_URL } from '../../config';
 import {
   ArrowLeft,
@@ -119,10 +120,13 @@ function paymentDateIso(dateValue) {
   return new Date(year, month - 1, day, now.getHours(), now.getMinutes(), now.getSeconds()).toISOString();
 }
 
+const collectable = rows => rows.filter(l => l.status === 'active' && Number(l.pending_amount) > 0);
+
 export default function CollectPayment() {
   const { user } = useAuth();
+  const { showToast } = useToast();
   const navigate = useNavigate();
-  const [loans, setLoans] = useState([]);
+  const [loans, setLoans] = useState(() => collectable(readCachedList('/api/loans/') || []));
   const [payments, setPayments] = useState([]);
   const [selectedLoan, setSelectedLoan] = useState(null);
   const [activePartyType, setActivePartyType] = useState('customers');
@@ -165,14 +169,10 @@ export default function CollectPayment() {
   }
 
   useEffect(() => {
-    apiFetch('/api/loans/')
-      .then(r => r.json())
-      .then(data => {
-        const rows = Array.isArray(data) ? data : [];
-        setLoans(rows.filter(l => l.status === 'active' && Number(l.pending_amount) > 0));
-      })
-      .catch(console.error);
-  }, []);
+    fetchList('/api/loans/', 'Could not load borrowers.')
+      .then(rows => setLoans(collectable(rows)))
+      .catch(err => showToast(err.message, 'error'));
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
     if (!selectedLoan?.id) return;

@@ -102,3 +102,32 @@ export async function apiFetch(path, options = {}) {
   }
   return res;
 }
+
+// ── Saved lists: open screens instantly with the last data, refresh in the background ──
+// Keyed by organisation, book and signed-in person (the server filters lists by role), and
+// prefixed "dk_app_data" so clearSession() wipes them on sign-out.
+function listCacheKey(path) {
+  const u = savedUser();
+  return `dk_app_data_list_${getOrgId()}_${getBusiness()}_${u?.role || ''}_${u?.phone || u?.name || ''}_${path}`;
+}
+
+export function readCachedList(path) {
+  try {
+    const rows = JSON.parse(localStorage.getItem(listCacheKey(path)) || 'null');
+    return Array.isArray(rows) ? rows : null;
+  } catch { return null; }
+}
+
+export function writeCachedList(path, rows) {
+  try { localStorage.setItem(listCacheKey(path), JSON.stringify(rows)); } catch { /* storage full or blocked */ }
+}
+
+// GET a list, throwing a readable error on failure, and save it for next time.
+export async function fetchList(path, fallbackError = 'Could not load data.') {
+  const res = await apiFetch(path);
+  if (!res.ok) throw new Error(await readError(res, fallbackError));
+  const data = await res.json();
+  const rows = Array.isArray(data) ? data : [];
+  writeCachedList(path, rows);
+  return rows;
+}
