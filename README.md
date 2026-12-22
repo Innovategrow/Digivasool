@@ -96,7 +96,7 @@ service.
    `VITE_API_BASE_URL` to that Render URL. If Render assigns a different
    subdomain, update that value and push — Netlify rebuilds automatically.
 3. `CORS_ORIGINS` in `render.yaml` must match the Netlify site's exact origin
-   (`https://digivasool.netlify.app`) or the browser will reject every API
+   (`https://digivasool-z42w.netlify.app`) or the browser will reject every API
    call with "Failed to fetch".
 
 **Known limits of the free tier**, so there are no surprises later:
