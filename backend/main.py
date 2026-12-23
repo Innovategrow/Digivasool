@@ -579,10 +579,34 @@ def _otp_key(purpose: str, contact: str) -> str:
     return f"{purpose}:{normalize_phone(contact) or contact.strip().lower()}"
 
 
+# TEMPORARY stop-gap while SMS delivery is unavailable: for the phones listed in OTP_SCREEN_PHONES the
+# login code is shown on screen instead of texted, until OTP_SCREEN_UNTIL (YYYY-MM-DD, at most 14 days
+# ahead; anything later, missing or invalid turns it off). Anyone who types a listed number can log in
+# as that person, so keep the list to the owner's own number and remove both settings once SMS works.
+OTP_SCREEN_MAX_DAYS = 14
+
+
+def _otp_on_screen(contact: str) -> bool:
+    phones = {normalize_phone(p) for p in os.environ.get("OTP_SCREEN_PHONES", "").split(",") if p.strip()}
+    phones.discard("")
+    if not phones or normalize_phone(contact) not in phones:
+        return False
+    try:
+        until = datetime.strptime(os.environ.get("OTP_SCREEN_UNTIL", "").strip(), "%Y-%m-%d").date()
+    except ValueError:
+        return False
+    today = datetime.now(timezone.utc).date()
+    return today <= until and (until - today).days <= OTP_SCREEN_MAX_DAYS
+
+
 def _otp_response(otp: str, contact: str, extra: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-    send_otp_sms(contact, otp)
-    body = {"status": "otp_sent", "message": "OTP sent", "dev_mode": OTP_DEV_MODE}
-    if OTP_DEV_MODE:
+    on_screen = OTP_DEV_MODE or _otp_on_screen(contact)
+    if on_screen and not OTP_DEV_MODE:
+        print(f"WARNING: login code for {normalize_phone(contact)} shown on screen (OTP_SCREEN_PHONES)")
+    else:
+        send_otp_sms(contact, otp)
+    body = {"status": "otp_sent", "message": "OTP sent", "dev_mode": on_screen}
+    if on_screen:
         body["dev_otp"] = otp
     if extra:
         body.update(extra)
