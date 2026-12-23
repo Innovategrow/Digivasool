@@ -4,6 +4,9 @@
   base = "web"
   command = "npm ci --include=dev && npm run build"
   publish = "dist"
+  # Skip the build (and save Netlify credits) when a push changes nothing the website uses,
+  # e.g. backend-only commits. Runs from `base`; exit 0 = skip, anything else = build.
+  ignore = "git diff --quiet $CACHED_COMMIT_REF $COMMIT_REF -- . ':!android' ../netlify.toml"
 
 [build.environment]
   NODE_VERSION = "22"
