@@ -15,6 +15,7 @@ call it from main.py instead of only returning the deep link.
 
 import json
 import os
+import urllib.error
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
@@ -131,6 +132,12 @@ def send_otp_sms(phone: str, otp: str) -> None:
         if not result.get("return"):
             raise RuntimeError(str(result.get("message")))
     except Exception as exc:  # network error, bad key, no wallet balance, ...
-        print(f"Fast2SMS OTP to {phone} failed: {exc}")
+        detail = str(exc)
+        if isinstance(exc, urllib.error.HTTPError):  # keep Fast2SMS's own reason (bad key, no balance, route not enabled)
+            try:
+                detail = f"{exc} {exc.read().decode('utf-8', 'replace')[:300]}"
+            except Exception:
+                pass
+        print(f"Fast2SMS OTP to {phone} failed: {detail}")
         if not dev_mode:
             raise HTTPException(status_code=503, detail="Could not send the OTP SMS. Please try again.")
