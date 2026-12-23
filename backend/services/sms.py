@@ -103,13 +103,33 @@ def queue_disbursement_sms_batch(messages: list[tuple[str, str]]) -> None:
         list(pool.map(lambda pm: queue_disbursement_sms(*pm), messages))
 
 
-def send_otp_sms(phone: str, otp: str) -> None:
-    """Deliver a login OTP through Fast2SMS (route "otp").
+def _fast2sms(api_key: str, params: dict) -> str:
+    """One Fast2SMS bulkV2 call. Returns "" on success, otherwise Fast2SMS's own reason."""
+    request = urllib.request.Request(
+        f"https://www.fast2sms.com/dev/bulkV2?{urllib.parse.urlencode(params)}",
+        headers={"authorization": api_key, "cache-control": "no-cache"},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=10) as resp:
+            result = json.loads(resp.read().decode("utf-8"))
+        return "" if result.get("return") else str(result.get("message") or result)
+    except urllib.error.HTTPError as exc:  # keep Fast2SMS's reason (bad key, no balance, route not enabled)
+        try:
+            return f"{exc} {exc.read().decode('utf-8', 'replace')[:300]}"
+        except Exception:
+            return str(exc)
+    except Exception as exc:  # network error, timeout, bad JSON
+        return str(exc)
 
-    Needs FAST2SMS_API_KEY in the environment. Without a key the OTP is only
-    printed to the server log, which is fine for OTP_DEV_MODE testing; with
-    OTP_DEV_MODE off a missing key or a gateway failure raises a 503 so the
-    user is told instead of waiting for an SMS that never comes.
+
+def send_otp_sms(phone: str, otp: str) -> None:
+    """Deliver a login OTP through Fast2SMS.
+
+    Tries the cheap "otp" route first; Fast2SMS only opens it after website verification. While it is
+    unavailable, falls back to the "q" (Quick SMS) route, which needs one wallet recharge of 100 INR.
+    Needs FAST2SMS_API_KEY in the environment. Without a key the OTP is only printed to the server log,
+    which is fine for OTP_DEV_MODE testing; with OTP_DEV_MODE off a missing key or a gateway failure
+    raises a 503 so the user is told instead of waiting for an SMS that never comes.
     """
     api_key = os.environ.get("FAST2SMS_API_KEY", "").strip()
     dev_mode = os.environ.get("OTP_DEV_MODE", "").strip().lower() in {"1", "true", "yes", "on"}
@@ -121,23 +141,13 @@ def send_otp_sms(phone: str, otp: str) -> None:
 
     digits = "".join(ch for ch in phone if ch.isdigit())
     number = digits[-10:]  # Fast2SMS takes the 10-digit Indian number
-    query = urllib.parse.urlencode({"route": "otp", "variables_values": otp, "numbers": number})
-    request = urllib.request.Request(
-        f"https://www.fast2sms.com/dev/bulkV2?{query}",
-        headers={"authorization": api_key, "cache-control": "no-cache"},
-    )
-    try:
-        with urllib.request.urlopen(request, timeout=10) as resp:
-            result = json.loads(resp.read().decode("utf-8"))
-        if not result.get("return"):
-            raise RuntimeError(str(result.get("message")))
-    except Exception as exc:  # network error, bad key, no wallet balance, ...
-        detail = str(exc)
-        if isinstance(exc, urllib.error.HTTPError):  # keep Fast2SMS's own reason (bad key, no balance, route not enabled)
-            try:
-                detail = f"{exc} {exc.read().decode('utf-8', 'replace')[:300]}"
-            except Exception:
-                pass
-        print(f"Fast2SMS OTP to {phone} failed: {detail}")
-        if not dev_mode:
-            raise HTTPException(status_code=503, detail="Could not send the OTP SMS. Please try again.")
+    otp_error = _fast2sms(api_key, {"route": "otp", "variables_values": otp, "numbers": number})
+    if not otp_error:
+        return
+    message = f"{otp} is your DigiVasool login code. It is valid for 5 minutes. Do not share it with anyone."
+    quick_error = _fast2sms(api_key, {"route": "q", "message": message, "numbers": number, "flash": "0"})
+    if not quick_error:
+        return
+    print(f"Fast2SMS OTP to {phone} failed. otp route: {otp_error} | quick route: {quick_error}")
+    if not dev_mode:
+        raise HTTPException(status_code=503, detail="Could not send the OTP SMS. Please try again.")
