@@ -10,6 +10,8 @@ const ROLES = [
   { key: 'BORROWER', label: 'Borrower', Icon: Wallet, match: ['BORROWER'] },
 ];
 const roleMatches = (key, r) => ROLES.find(x => x.key === key).match.includes(String(r || '').toUpperCase());
+// The role tab is only a hint: the server knows what this number is. Matching organisations are listed first.
+const byChosenRole = (key) => (a, b) => Number(roleMatches(key, b.role)) - Number(roleMatches(key, a.role));
 const EMPTY_OTP = ['', '', '', '', '', ''];
 const ROLE_LABEL = { OWNER: 'Owner', ADMIN: 'Admin', COLLECTOR: 'Collector', BORROWER: 'Borrower' };
 
@@ -83,20 +85,21 @@ export default function Login() {
     run(async () => {
       try {
         const data = await post('/api/auth/verify-otp', { contact: contact.trim(), otp: code });
-        const roleName = ROLES.find(x => x.key === roleKey).label;
-        if (data.status === 'ok') {
-          if (!roleMatches(roleKey, data.member_role) && !roleMatches(roleKey, data.role)) {
-            throw new Error(`This number is not registered as ${roleName}. Pick the right role above and try again.`);
-          }
-          return login(data);
-        }
+        // The code is used up once verified, so never reject a correct sign-in over the role tab:
+        // the server says what this number is (collector, admin or borrower) and the app opens that.
+        if (data.status === 'ok') return login(data);
         setPending(data.pending_requests || []);
         if (data.status === 'select_org') {
-          const mine = data.organizations.filter(o => roleMatches(roleKey, o.role));
-          if (mine.length === 0) throw new Error(`This number is not registered as ${roleName}. Pick the right role above and try again.`);
-          setOrgs(mine); setSelectionToken(data.selection_token); setStep('select'); return;
+          setOrgs([...data.organizations].sort(byChosenRole(roleKey)));
+          setSelectionToken(data.selection_token); setStep('select'); return;
         }
-        setRegistrationToken(data.registration_token); setStep('register');
+        // A number we don't know yet
+        if (roleKey === 'BORROWER') {
+          setStep('phone'); setOtp(EMPTY_OTP); setDevOtp('');
+          throw new Error('We could not find a loan for this mobile number. Ask your lender to check the number they saved for you.');
+        }
+        setRegistrationToken(data.registration_token);
+        setStep(roleKey === 'COLLECTOR' ? 'join' : 'register');   // staff join an organisation; owners create one
       } catch (err) {
         setOtp(EMPTY_OTP); otpRefs.current[0]?.focus();
         throw err;
@@ -128,9 +131,17 @@ export default function Login() {
   };
 
   const onOtpChange = (val, idx) => {
-    if (!/^\d?$/.test(val)) return;
-    const next = [...otp]; next[idx] = val; setOtp(next);
-    if (val && idx < 5) otpRefs.current[idx + 1]?.focus();
+    const digits = val.replace(/\D/g, '');
+    if (digits.length > 1) {             // SMS autofill or a paste lands the whole code in one box
+      const next = [...otp];
+      digits.slice(0, 6 - idx).split('').forEach((d, i) => { next[idx + i] = d; });
+      setOtp(next);
+      otpRefs.current[Math.min(5, idx + digits.length - 1)]?.focus();
+      return;
+    }
+    if (val && !digits) return;
+    const next = [...otp]; next[idx] = digits; setOtp(next);
+    if (digits && idx < 5) otpRefs.current[idx + 1]?.focus();
   };
   const onOtpKey = (e, idx) => {
     if (e.key === 'Backspace' && !otp[idx] && idx > 0) otpRefs.current[idx - 1]?.focus();
@@ -223,7 +234,7 @@ export default function Login() {
             <div className="otp-row" onPaste={onOtpPaste}>
               {otp.map((digit, i) => (
                 <input key={i} id={`otp-box-${i}`} ref={el => { otpRefs.current[i] = el; }} aria-label={`Digit ${i + 1}`}
-                  type="tel" inputMode="numeric" autoComplete={i === 0 ? 'one-time-code' : 'off'} maxLength={1} value={digit}
+                  type="tel" inputMode="numeric" autoComplete={i === 0 ? 'one-time-code' : 'off'} maxLength={i === 0 ? 6 : 1} value={digit}
                   onChange={e => onOtpChange(e.target.value, i)} onKeyDown={e => onOtpKey(e, i)}
                   style={{ background: digit ? 'var(--brand-soft)' : 'var(--bg)', border: `2px solid ${digit ? 'var(--brand)' : 'var(--border)'}`, color: 'var(--text)' }} />
               ))}
@@ -238,6 +249,7 @@ export default function Login() {
 
         {step === 'select' && (
           <div>
+            {back(reset, 'Use a different number')}
             <h2 className="login-title">Choose organisation</h2>
             <p className="login-sub">Your number belongs to more than one organisation.</p>
             {orgs.map(o => (
@@ -293,7 +305,7 @@ export default function Login() {
 
         {step === 'join' && (
           <form onSubmit={sendJoinRequest}>
-            {back(() => setStep(selectionToken ? 'select' : 'register'), 'Back')}
+            {back(() => (selectionToken ? setStep('select') : roleKey === 'COLLECTOR' ? reset() : setStep('register')), 'Back')}
             <h2 className="login-title" style={{ textAlign: 'left' }}>Join an organisation</h2>
             <p className="login-sub" style={{ textAlign: 'left' }}>
               Ask the owner or an admin for the organisation code (shown on their Staff screen). They will get your request and must approve it before you can sign in.
@@ -318,6 +330,11 @@ export default function Login() {
             <button id="send-join-btn" type="submit" className="save-btn" disabled={loading || joinCode.trim().length < 3 || joinName.trim().length < 2}>
               {loading ? 'Sending…' : 'Send request →'}
             </button>
+            {!selectionToken && (
+              <button type="button" className="login-link" onClick={() => { setError(''); setStep('register'); }}>
+                <Plus size={14} /> Starting your own finance business? Create an organisation
+              </button>
+            )}
           </form>
         )}
 

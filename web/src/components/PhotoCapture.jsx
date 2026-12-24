@@ -2,6 +2,26 @@ import { useEffect, useRef, useState } from 'react';
 import { useLanguage } from '../context/LanguageContext';
 import { Camera, Upload, X, RefreshCw, Check } from 'lucide-react';
 
+// Resize an image data URL so its longest side is at most `maxSide` px, as a JPEG (a ~150-300 KB data URL).
+function shrinkImage(dataUrl, maxSide = 1280, quality = 0.8) {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => {
+      const scale = Math.min(1, maxSide / Math.max(img.width, img.height));
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.round(img.width * scale);
+      canvas.height = Math.round(img.height * scale);
+      const ctx = canvas.getContext('2d');
+      ctx.fillStyle = '#fff';                       // transparent PNGs become white, not black
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+      resolve(canvas.toDataURL('image/jpeg', quality));
+    };
+    img.onerror = () => reject(new Error('Not an image'));
+    img.src = dataUrl;
+  });
+}
+
 // Reusable photo input that supports both file upload and live camera capture.
 // `value` is a base64 data URL (or null). `onChange(dataUrl)` is called on change.
 export default function PhotoCapture({ value, onChange, size = 72, label }) {
@@ -12,9 +32,11 @@ export default function PhotoCapture({ value, onChange, size = 72, label }) {
 
   const handleFile = (e) => {
     const file = e.target.files?.[0];
+    e.target.value = '';                 // picking the same photo again must still work
     if (!file) return;
     const reader = new FileReader();
-    reader.onload = (ev) => onChange(ev.target.result);
+    // Phone photos are 3-6 MB, more than the server accepts: shrink them first (like camera captures)
+    reader.onload = (ev) => shrinkImage(ev.target.result).then(onChange).catch(() => onChange(ev.target.result));
     reader.readAsDataURL(file);
   };
 
@@ -105,6 +127,7 @@ function CameraModal({ onClose, onCapture }) {
   };
 
   useEffect(() => {
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- starting the camera stream on open is intended
     if (!snapshot) startStream(facing);
     return stopStream;
     // eslint-disable-next-line react-hooks/exhaustive-deps

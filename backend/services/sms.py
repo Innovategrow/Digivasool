@@ -33,39 +33,49 @@ SUPPORTED_LANGUAGES = {
 
 DEFAULT_LANGUAGE = "en"
 
-# {name}, {account_number}, {loan_amount}, {cash_disbursed}, {installment}, {due_date} placeholders
+# {name}, {account_number}, {loan_amount}, {cash_disbursed} placeholders, then the repayment clause below
 _TEMPLATES = {
-    "en": (
-        "Dear {name}, your loan of Rs.{loan_amount} has been disbursed. "
-        "Cash handed over: Rs.{cash_disbursed}. Your Account No: {account_number}. "
-        "Repayment due: Rs.{installment} by {due_date}. - DigiVasool"
-    ),
-    "hi": (
-        "प्रिय {name}, आपका Rs.{loan_amount} का लोन जारी कर दिया गया है। "
-        "नकद राशि: Rs.{cash_disbursed}. आपका खाता संख्या: {account_number}. "
-        "चुकौती राशि: Rs.{installment}, तिथि: {due_date} तक। - DigiVasool"
-    ),
-    "ta": (
-        "அன்புள்ள {name}, உங்கள் Rs.{loan_amount} கடன் வழங்கப்பட்டது. "
-        "கையில் தரப்பட்ட தொகை: Rs.{cash_disbursed}. உங்கள் கணக்கு எண்: {account_number}. "
-        "திருப்பிச் செலுத்த வேண்டிய தொகை: Rs.{installment}, தேதி: {due_date}. - DigiVasool"
-    ),
-    "te": (
-        "ప్రియమైన {name}, మీ Rs.{loan_amount} రుణం మంజూరు చేయబడింది. "
-        "చేతికి ఇచ్చిన నగదు: Rs.{cash_disbursed}. మీ ఖాతా సంఖ్య: {account_number}. "
-        "చెల్లించవలసిన మొత్తం: Rs.{installment}, తేదీ: {due_date} లోపు. - DigiVasool"
-    ),
-    "kn": (
-        "ಪ್ರಿಯ {name}, ನಿಮ್ಮ Rs.{loan_amount} ಸಾಲವನ್ನು ವಿತರಿಸಲಾಗಿದೆ. "
-        "ಕೈಗೆ ನೀಡಿದ ನಗದು: Rs.{cash_disbursed}. ನಿಮ್ಮ ಖಾತೆ ಸಂಖ್ಯೆ: {account_number}. "
-        "ಮರುಪಾವತಿಸಬೇಕಾದ ಮೊತ್ತ: Rs.{installment}, ದಿನಾಂಕ: {due_date}. - DigiVasool"
-    ),
-    "ml": (
-        "പ്രിയ {name}, നിങ്ങളുടെ Rs.{loan_amount} വായ്പ വിതരണം ചെയ്തു. "
-        "കൈയിൽ നൽകിയ തുക: Rs.{cash_disbursed}. നിങ്ങളുടെ അക്കൗണ്ട് നമ്പർ: {account_number}. "
-        "തിരിച്ചടയ്‌ക്കേണ്ട തുക: Rs.{installment}, തീയതി: {due_date}. - DigiVasool"
-    ),
+    "en": "Dear {name}, your loan of Rs.{loan_amount} has been disbursed. "
+          "Cash handed over: Rs.{cash_disbursed}. Your Account No: {account_number}. {repayment} - DigiVasool",
+    "hi": "प्रिय {name}, आपका Rs.{loan_amount} का लोन जारी कर दिया गया है। "
+          "नकद राशि: Rs.{cash_disbursed}. आपका खाता संख्या: {account_number}. {repayment} - DigiVasool",
+    "ta": "அன்புள்ள {name}, உங்கள் Rs.{loan_amount} கடன் வழங்கப்பட்டது. "
+          "கையில் தரப்பட்ட தொகை: Rs.{cash_disbursed}. உங்கள் கணக்கு எண்: {account_number}. {repayment} - DigiVasool",
+    "te": "ప్రియమైన {name}, మీ Rs.{loan_amount} రుణం మంజూరు చేయబడింది. "
+          "చేతికి ఇచ్చిన నగదు: Rs.{cash_disbursed}. మీ ఖాతా సంఖ్య: {account_number}. {repayment} - DigiVasool",
+    "kn": "ಪ್ರಿಯ {name}, ನಿಮ್ಮ Rs.{loan_amount} ಸಾಲವನ್ನು ವಿತರಿಸಲಾಗಿದೆ. "
+          "ಕೈಗೆ ನೀಡಿದ ನಗದು: Rs.{cash_disbursed}. ನಿಮ್ಮ ಖಾತೆ ಸಂಖ್ಯೆ: {account_number}. {repayment} - DigiVasool",
+    "ml": "പ്രിയ {name}, നിങ്ങളുടെ Rs.{loan_amount} വായ്പ വിതരണം ചെയ്തു. "
+          "കൈയിൽ നൽകിയ തുക: Rs.{cash_disbursed}. നിങ്ങളുടെ അക്കൗണ്ട് നമ്പർ: {account_number}. {repayment} - DigiVasool",
 }
+
+# The repayment clause states the instalment AND, separately, the full amount due by the final date, so a
+# borrower never reads "Rs.200 by <final date>" as the whole repayment.
+#   installment: "<label>: Rs.<amount> <how often>, "   full: "<full amount> Rs.<total> <by date>."
+_REPAYMENT = {
+    "en": {"label": "Repayment", "full": "full amount Rs.{total} by {due}.", "full_only": "Repay the full amount Rs.{total} by {due}.",
+           "freq": {"daily": "per day", "weekly": "per week", "monthly": "per month", "custom": "per instalment"}},
+    "hi": {"label": "चुकौती", "full": "पूरी राशि Rs.{total} {due} तक।", "full_only": "पूरी राशि Rs.{total} {due} तक चुकाएं।",
+           "freq": {"daily": "प्रतिदिन", "weekly": "प्रति सप्ताह", "monthly": "प्रति माह", "custom": "प्रति किस्त"}},
+    "ta": {"label": "திருப்பிச் செலுத்துதல்", "full": "முழுத் தொகை Rs.{total} {due} க்குள்.",
+           "full_only": "முழுத் தொகை Rs.{total} ஐ {due} க்குள் செலுத்தவும்.",
+           "freq": {"daily": "தினமும்", "weekly": "வாரந்தோறும்", "monthly": "மாதந்தோறும்", "custom": "ஒவ்வொரு தவணைக்கும்"}},
+    "te": {"label": "తిరిగి చెల్లింపు", "full": "మొత్తం Rs.{total} {due} లోపు.", "full_only": "మొత్తం Rs.{total} ను {due} లోపు చెల్లించండి.",
+           "freq": {"daily": "ప్రతిరోజూ", "weekly": "ప్రతి వారం", "monthly": "ప్రతి నెల", "custom": "ప్రతి వాయిదాకు"}},
+    "kn": {"label": "ಮರುಪಾವತಿ", "full": "ಪೂರ್ಣ ಮೊತ್ತ Rs.{total} {due} ರೊಳಗೆ.", "full_only": "ಪೂರ್ಣ ಮೊತ್ತ Rs.{total} ಅನ್ನು {due} ರೊಳಗೆ ಪಾವತಿಸಿ.",
+           "freq": {"daily": "ಪ್ರತಿದಿನ", "weekly": "ಪ್ರತಿ ವಾರ", "monthly": "ಪ್ರತಿ ತಿಂಗಳು", "custom": "ಪ್ರತಿ ಕಂತಿಗೆ"}},
+    "ml": {"label": "തിരിച്ചടവ്", "full": "മുഴുവൻ തുക Rs.{total} {due} നകം.", "full_only": "മുഴുവൻ തുക Rs.{total} {due} നകം അടയ്ക്കുക.",
+           "freq": {"daily": "ദിവസവും", "weekly": "ആഴ്ചതോറും", "monthly": "മാസംതോറും", "custom": "ഓരോ ഗഡുവിനും"}},
+}
+
+
+def _repayment_clause(language: str, installment: float, frequency: str, total: float, due_date: str) -> str:
+    parts = _REPAYMENT.get(language, _REPAYMENT[DEFAULT_LANGUAGE])
+    total_text, due = f"{total:,.0f}", due_date or "-"
+    if installment and installment > 0:
+        how_often = parts["freq"].get(frequency or "monthly", parts["freq"]["custom"])
+        return f"{parts['label']}: Rs.{installment:,.0f} {how_often}, " + parts["full"].format(total=total_text, due=due)
+    return parts["full_only"].format(total=total_text, due=due)
 
 
 def build_disbursement_sms(
@@ -77,6 +87,8 @@ def build_disbursement_sms(
     cash_disbursed: float,
     installment: float,
     due_date: str,
+    frequency: str = "monthly",
+    total_due: float | None = None,
 ) -> str:
     """Render the post-disbursement SMS in the borrower's preferred Indian language."""
     template = _TEMPLATES.get(language, _TEMPLATES[DEFAULT_LANGUAGE])
@@ -85,8 +97,8 @@ def build_disbursement_sms(
         account_number=account_number,
         loan_amount=f"{loan_amount:,.0f}",
         cash_disbursed=f"{cash_disbursed:,.0f}",
-        installment=f"{installment:,.0f}",
-        due_date=due_date or "-",
+        repayment=_repayment_clause(language, installment, frequency,
+                                    loan_amount if total_due is None else total_due, due_date),
     )
 
 
@@ -122,7 +134,15 @@ def _fast2sms(api_key: str, params: dict) -> str:
         return str(exc)
 
 
-def send_otp_sms(phone: str, otp: str) -> None:
+_OTP_MESSAGES = {
+    "login": "{otp} is your DigiVasool login code. It is valid for 5 minutes. Do not share it with anyone.",
+    # Sent while a lender registers the borrower. Worded so it is never mistaken for a login code.
+    "verify": "{otp} is the code to confirm your mobile number with your lender on DigiVasool. "
+              "This is NOT a login code. Valid for 5 minutes.",
+}
+
+
+def send_otp_sms(phone: str, otp: str, purpose: str = "login") -> None:
     """Deliver a login OTP through Fast2SMS.
 
     Tries the cheap "otp" route first; Fast2SMS only opens it after website verification. While it is
@@ -144,7 +164,7 @@ def send_otp_sms(phone: str, otp: str) -> None:
     otp_error = _fast2sms(api_key, {"route": "otp", "variables_values": otp, "numbers": number})
     if not otp_error:
         return
-    message = f"{otp} is your DigiVasool login code. It is valid for 5 minutes. Do not share it with anyone."
+    message = _OTP_MESSAGES.get(purpose, _OTP_MESSAGES["login"]).format(otp=otp)
     quick_error = _fast2sms(api_key, {"route": "q", "message": message, "numbers": number, "flash": "0"})
     if not quick_error:
         return

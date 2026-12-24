@@ -54,6 +54,17 @@ export default function Platform() {
     const res = await apiFetch(`/api/platform/subscriptions/${orgId}`);
     if (res.ok) setDetail(await res.json());
   };
+  // Undo an owner's "delete organisation" (everyone was locked out) within the retention period
+  const restore = async () => {
+    setBusy(true);
+    try {
+      const res = await apiFetch(`/api/platform/organizations/${detail.org_id}/restore`, { method: 'POST', body: JSON.stringify({ reason }) });
+      if (!res.ok) throw new Error(await readError(res));
+      setDetail(await res.json()); setReason(''); load(q);
+      showToast('Organisation restored: its members can sign in again');
+    } catch (err) { showToast(err.message, 'error'); }
+    setBusy(false);
+  };
   const act = async (path, body) => {
     setBusy(true);
     try {
@@ -82,7 +93,11 @@ export default function Platform() {
       <div className="plat-search"><Search size={16} /><input className="form-input" placeholder="Search name, ID or owner phone" value={q} onChange={e => setQ(e.target.value)} /></div>
       {rows.map(x => (
         <button type="button" key={x.org_id} className="card plat-row" onClick={() => open(x.org_id)}>
-          <div className="sub-pay-main"><strong>{x.organization_name}</strong><span className={`badge badge-${TONE[x.state] || 'gray'}`}>{x.state.replace('_', ' ')}</span></div>
+          <div className="sub-pay-main"><strong>{x.organization_name}</strong>
+            {x.org_status === 'deletion_requested'
+              ? <span className="badge badge-red">deletion requested</span>
+              : <span className={`badge badge-${TONE[x.state] || 'gray'}`}>{x.state.replace('_', ' ')}</span>}
+          </div>
           <div className="sub-muted">{x.org_id} · {x.owner_phone || 'no owner'} · {x.plan_id || '—'}</div>
           <div className="sub-muted">{x.state === 'trial' || x.state === 'trial_expired' ? `Trial ends ${day(x.trial_end)}` : x.current_period_end ? `Paid until ${day(x.current_period_end)}` : ''} {x.payments_count ? `· ${inr(x.payments_total)} paid` : ''}</div>
         </button>
@@ -94,6 +109,16 @@ export default function Platform() {
             <div className="sub-row"><span className="sub-muted">ID</span><span>{detail.org_id}</span></div>
             <div className="sub-row"><span className="sub-muted">Owner</span><span>{detail.owner_phone || '—'}</span></div>
             <div className="sub-row"><span className="sub-muted">State</span><span className={`badge badge-${TONE[detail.state] || 'gray'}`}>{detail.state.replace('_', ' ')}</span></div>
+            {detail.org_status === 'deletion_requested' && (
+              <div className="card" style={{ borderColor: 'var(--red)' }}>
+                <strong>The owner asked to delete this organisation.</strong>
+                <div className="sub-muted" style={{ margin: '4px 0 10px' }}>Everyone is locked out; nothing has been erased. Restore it if this was a mistake.</div>
+                <input className="form-input" placeholder="Reason (required, goes in the audit log)" value={reason} onChange={e => setReason(e.target.value)} />
+                <button type="button" className="btn btn-primary" style={{ marginTop: 8, width: '100%' }} disabled={busy || reason.trim().length < 3} onClick={restore}>
+                  Restore organisation
+                </button>
+              </div>
+            )}
             <div className="sub-row"><span className="sub-muted">Trial end</span><span>{day(detail.trial_end)}</span></div>
             <div className="sub-row"><span className="sub-muted">Paid until</span><span>{day(detail.current_period_end)}</span></div>
             {detail.is_exempt ? <div className="sub-muted">Lifetime free organisation: it can't be changed here.</div> : (

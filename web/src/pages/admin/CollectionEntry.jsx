@@ -5,6 +5,7 @@ import { apiFetch, fetchList, newIdempotencyKey, readCachedList, readError } fro
 import { useLanguage } from '../../context/LanguageContext';
 import { useAuth } from '../../context/AuthContext';
 import { useToast } from '../../components/Toast';
+import { useCanWrite, READ_ONLY_HINT } from '../../context/SubscriptionContext';
 
 export default function CollectionEntry() {
   const navigate = useNavigate();
@@ -25,6 +26,7 @@ export default function CollectionEntry() {
   const [showFilters, setShowFilters] = useState(false);
   const { user } = useAuth();
   const { showToast } = useToast();
+  const canWrite = useCanWrite();
   const paymentKeyRef = useRef(null);
   // Changing the entry makes it a new payment; retrying the same entry reuses its key
   useEffect(() => { paymentKeyRef.current = null; }, [selectedLoan?.id, amount, paymentMethod]);
@@ -36,9 +38,10 @@ export default function CollectionEntry() {
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
   const processedLoans = useMemo(() => {
-    let filtered = loans;
+    // Only borrowers who still owe money can be collected from (settled loans can't be "collected" again)
+    let filtered = loans.filter(l => l.status === 'active' && Number(l.pending_amount) > 0);
     if (searchQuery) {
-      filtered = loans.filter(l =>
+      filtered = filtered.filter(l =>
         l.customer_name.toLowerCase().includes(searchQuery.toLowerCase()) ||
         (l.customer_address || '').toLowerCase().includes(searchQuery.toLowerCase())
       );
@@ -52,8 +55,11 @@ export default function CollectionEntry() {
     });
   }, [loans, searchQuery, sortBy]);
 
+  const owed = Number(selectedLoan?.pending_amount) || 0;
+  const overLimit = Number(amount) > owed;
+
   const handleSave = async () => {
-    if (loading || !amount || !selectedLoan) return;
+    if (loading || !amount || !selectedLoan || overLimit || !(Number(amount) > 0)) return;
     if (!paymentKeyRef.current) paymentKeyRef.current = newIdempotencyKey();
     setLoading(true);
     try {
@@ -144,7 +150,7 @@ export default function CollectionEntry() {
     );
   }
 
-  const progress = (selectedLoan.collected_amount / selectedLoan.due_amount) * 100;
+  const progress = selectedLoan.due_amount > 0 ? Math.min((selectedLoan.collected_amount / selectedLoan.due_amount) * 100, 100) : 0;
   const clampedProgress = Math.min(Math.max(progress, 0), 100);
 
   return (
@@ -220,7 +226,9 @@ export default function CollectionEntry() {
           </button>
         </div>
 
-        <button className="save-btn" onClick={handleSave} disabled={loading || !amount}>
+        {overLimit && <div className="form-alert" role="alert">That is more than the ₹{owed.toLocaleString('en-IN')} still owed.</div>}
+        {!canWrite && <div className="form-alert" role="alert">{READ_ONLY_HINT}</div>}
+        <button className="save-btn" onClick={handleSave} disabled={loading || !canWrite || !(Number(amount) > 0) || overLimit || owed <= 0}>
           {loading ? t('processing') : `${t('record')} ₹${amount || '0'} ${t('payment')}`}
         </button>
       </div>

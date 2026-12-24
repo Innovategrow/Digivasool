@@ -6,6 +6,7 @@ import { apiFetch } from '../../utils/api';
 import ConfirmDialog from '../../components/ConfirmDialog';
 import { useLanguage } from '../../context/LanguageContext';
 import { Plus, X, Shield, UserCog, User, Phone, Mail, Lock, Check, ClipboardList, Pencil, Users, Trash2, Crown } from 'lucide-react';
+import { useCanWrite } from '../../context/SubscriptionContext';
 
 const ACTION_LABELS = {
   LOAN_CREATED: 'created a loan', PAYMENT_RECORDED: 'recorded a payment', BORROWER_UPDATED: 'edited a borrower',
@@ -53,7 +54,7 @@ function AddStaffModal({ onClose, onAdd, member, canAddAdmin }) {
         <div className="form-row">
           <div className="form-group">
             <label className="form-label">{t('phone')}</label>
-            <input className="form-input" value={form.phone} onChange={e => set('phone', e.target.value)} placeholder="Phone number" />
+            <input className="form-input" type="tel" inputMode="tel" autoComplete="tel" value={form.phone} onChange={e => set('phone', e.target.value)} placeholder="Phone number" />
           </div>
           <div className="form-group">
             <label className="form-label">{t('monthlyTarget')}</label>
@@ -134,7 +135,8 @@ function CollectorBorrowersModal({ member, collectors, onClose, onChanged }) {
 
 export default function Staff() {
   const { state, actions } = useAppData();
-  const { user } = useAuth();
+  const { user, refreshSession, logout } = useAuth();
+  const canWrite = useCanWrite();   // removing someone's access stays possible when view-only
   const { showToast } = useToast();
   const isOwner = user?.member_role === 'OWNER';
   const [transfer, setTransfer] = useState(null);
@@ -169,7 +171,7 @@ export default function Staff() {
           <div className="page-title">{t('staffManagement')}</div>
           <div className="page-subtitle">{state.staff.length} {t('teamMembers')} · {t('rbacEnabled')}</div>
         </div>
-        <button className="btn btn-primary" onClick={() => setShowAdd(true)}><Plus size={16} />{t('addStaff')}</button>
+        {canWrite && <button className="btn btn-primary" onClick={() => setShowAdd(true)}><Plus size={16} />{t('addStaff')}</button>}
       </div>
 
       <div className="card" style={{ marginBottom: 16, fontSize: 13 }}>
@@ -204,7 +206,7 @@ export default function Staff() {
                 {isOwner && s.member_role === 'ADMIN' && (
                   <button type="button" className="icon-btn" onClick={() => setTransfer(s)} aria-label={`Make ${s.name} the owner`} title="Make owner"><Crown size={16} /></button>
                 )}
-                {s.source === 'app' && canManage && (
+                {s.source === 'app' && canManage && canWrite && (
                   <button type="button" className="icon-btn" onClick={() => setEditing(s)} aria-label={`Edit ${s.name}`} title="Edit"><Pencil size={16} /></button>
                 )}
                 {s.source === 'app' && canManage && s.member_role !== 'OWNER' && !isSelf && (
@@ -337,12 +339,15 @@ export default function Staff() {
             if (!res.ok) throw new Error(data.detail || 'Could not transfer ownership');
             showToast(`${transfer.name} is now the owner`);
             setTransfer(null);
-            setTimeout(() => window.location.assign('/login'), 900);   // sign in again to refresh your role
+            // Pick up your new role (admin) straight away, so owner-only screens and buttons disappear
+            const refreshed = await refreshSession();
+            if (refreshed) setTimeout(() => window.location.replace('/'), 900);
+            else logout();
           } catch (err) { showToast(err.message, 'error'); setTransfer(null); }
           finally { setTransferBusy(false); }
         }}
       >
-        <p>{transfer?.name} will be the organisation owner. You become an admin and will be asked to sign in again.</p>
+        <p>{transfer?.name} will be the organisation owner. You become an admin.</p>
       </ConfirmDialog>
       {editing && <AddStaffModal member={editing} onClose={() => setEditing(null)} onAdd={async payload => {
         const { name, phone, email, target } = payload;

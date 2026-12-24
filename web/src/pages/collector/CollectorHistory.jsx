@@ -1,9 +1,10 @@
 import { useState, useEffect } from 'react';
 import { useAuth } from '../../context/AuthContext';
 import { useLanguage } from '../../context/LanguageContext';
-import { apiFetch, fetchList, readCachedList } from '../../utils/api';
+import { apiFetch, fetchList, readCachedList, readError } from '../../utils/api';
 import { useToast } from '../../components/Toast';
 import { ClipboardList, Banknote, Smartphone, Calendar, Pencil, Trash2, X, Check } from 'lucide-react';
+import { useCanWrite } from '../../context/SubscriptionContext';
 
 function localDateInputValue(dateValue) {
   const date = dateValue ? new Date(dateValue) : new Date();
@@ -29,6 +30,8 @@ export default function CollectorHistory() {
   const [payments, setPayments] = useState(() => readCachedList(listPath) || []);
   const [loading, setLoading] = useState(() => !readCachedList(listPath));
   const [editingPayment, setEditingPayment] = useState(null);
+  const [busyId, setBusyId] = useState(null);     // an edit or delete in progress (no double taps)
+  const canWrite = useCanWrite();
 
   useEffect(() => {
     fetchList(listPath, 'Could not load payments.')
@@ -48,34 +51,43 @@ export default function CollectorHistory() {
   }
 
   async function saveEdit() {
-    if (!editingPayment || !editingPayment.amount || !editingPayment.payment_date) return;
-    const response = await apiFetch(`/api/collector/payments/${editingPayment.id}`, {
-      method: 'PATCH',
-      body: JSON.stringify({
-        amount: Number(editingPayment.amount),
-        payment_method: editingPayment.payment_method,
-        payment_date: paymentDateIso(editingPayment.payment_date),
-        notes: editingPayment.notes || '',
-      }),
-    });
-    const data = await response.json();
-    if (!response.ok) {
-      alert(data.detail || 'Could not update payment');
-      return;
+    if (!editingPayment || editingPayment.amount === '' || !editingPayment.payment_date || busyId) return;
+    setBusyId(editingPayment.id);
+    try {
+      const response = await apiFetch(`/api/collector/payments/${editingPayment.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          amount: Number(editingPayment.amount),
+          payment_method: editingPayment.payment_method,
+          payment_date: paymentDateIso(editingPayment.payment_date),
+          notes: editingPayment.notes || '',
+        }),
+      });
+      if (!response.ok) throw new Error(await readError(response, 'Could not update payment'));
+      const data = await response.json();
+      setPayments(current => current.map(payment => payment.id === data.data.id ? { ...payment, ...data.data } : payment));
+      setEditingPayment(null);
+      showToast('Payment updated');
+    } catch (err) {
+      showToast(err.message || 'Could not update payment', 'error');
+    } finally {
+      setBusyId(null);
     }
-    setPayments(current => current.map(payment => payment.id === data.data.id ? { ...payment, ...data.data } : payment));
-    setEditingPayment(null);
   }
 
   async function deletePayment(payment) {
-    if (!window.confirm(`Delete the ₹${Number(payment.amount).toLocaleString('en-IN')} payment from ${payment.customer_name}?`)) return;
-    const response = await apiFetch(`/api/collector/payments/${payment.id}`, { method: 'DELETE' });
-    if (!response.ok) {
-      const data = await response.json();
-      alert(data.detail || 'Could not delete payment');
-      return;
+    if (busyId || !window.confirm(`Delete the ₹${Number(payment.amount).toLocaleString('en-IN')} payment from ${payment.customer_name}?`)) return;
+    setBusyId(payment.id);
+    try {
+      const response = await apiFetch(`/api/collector/payments/${payment.id}`, { method: 'DELETE' });
+      if (!response.ok) throw new Error(await readError(response, 'Could not delete payment'));
+      setPayments(current => current.filter(item => item.id !== payment.id));
+      showToast('Payment deleted');
+    } catch (err) {
+      showToast(err.message || 'Could not delete payment', 'error');
+    } finally {
+      setBusyId(null);
     }
-    setPayments(current => current.filter(item => item.id !== payment.id));
   }
 
   if (loading) {
@@ -165,8 +177,8 @@ export default function CollectorHistory() {
                       </div>
                     </div>
                     <div className="collector-history-actions">
-                      <button type="button" title="Edit payment" onClick={() => startEditing(p)}><Pencil size={14} /> Edit</button>
-                      <button type="button" title="Delete payment" onClick={() => deletePayment(p)}><Trash2 size={14} /> Delete</button>
+                      <button type="button" title="Edit payment" disabled={!canWrite} onClick={() => startEditing(p)}><Pencil size={14} /> Edit</button>
+                      <button type="button" title="Delete payment" disabled={!canWrite} onClick={() => deletePayment(p)}><Trash2 size={14} /> Delete</button>
                     </div>
                   </div>
                 </div>

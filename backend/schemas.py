@@ -1,4 +1,5 @@
 import re
+from datetime import date as _date, datetime as _datetime
 from typing import Any, Literal, Optional, List, Dict
 
 from pydantic import BaseModel, Field, field_validator
@@ -8,6 +9,7 @@ LanguageCode = Literal["en", "hi", "ta", "te", "kn", "ml"]
 _PHONE_RE = re.compile(r"^\+?[0-9]{10,15}$")
 _EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 _MAX_PHOTO_CHARS = 3_000_000  # ~2 MB image as a data URL
+_MAX_AMOUNT = 100_000_000     # ₹10 crore: anything above is a typing mistake
 
 _TEXT_LIMITS = {
     "customer_address": 300, "guarantor_address": 300, "shop_name": 120,
@@ -15,16 +17,53 @@ _TEXT_LIMITS = {
 }
 
 
-def _clean_phone(value: Optional[str], label: str) -> Optional[str]:
+def _clean_phone(value: Optional[str], label: str, login: bool = False) -> Optional[str]:
+    """Tidy a phone number. Indian trunk/international prefixes (0, 0091) are dropped so the same person
+    always has the same number. Numbers people sign in with (`login=True`) must be 10-digit Indian mobiles."""
     if value is None:
         return None
     value = value.strip()
     if not value:
         return ""
-    compact = re.sub(r"[\s\-()]", "", value)
+    compact = re.sub(r"[\s\-().]", "", value)
+    if compact.startswith("0091") and len(compact) == 14:
+        compact = "+91" + compact[4:]
+    elif compact.startswith("0") and len(compact) == 11 and compact.isdigit():
+        compact = compact[1:]
     if not _PHONE_RE.match(compact):
         raise ValueError(f"{label} must be a valid mobile number (10-15 digits)")
+    if login:
+        digits = compact.lstrip("+")
+        if len(digits) == 12 and digits.startswith("91"):
+            digits = digits[2:]
+        if len(digits) != 10:
+            raise ValueError(f"{label} must be a 10-digit mobile number")
     return compact
+
+
+def _clean_date(value: Any, label: str) -> str:
+    """A calendar date as YYYY-MM-DD (a full ISO timestamp is cut to its date)."""
+    text = str(value or "").strip()
+    try:
+        return _date.fromisoformat(text[:10]).isoformat()
+    except ValueError:
+        raise ValueError(f"{label} must be a date like 2026-12-31")
+
+
+def _clean_timestamp(value: Any, label: str) -> Optional[str]:
+    """An ISO date or date-time, kept as sent (so its time zone is preserved). Empty means "now"."""
+    if value is None or str(value).strip() == "":
+        return None
+    text = str(value).strip()
+    try:
+        _datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        raise ValueError(f"{label} must be a date/time like 2026-12-31T10:30:00")
+    return text
+
+
+def _clean_person_name(value: Any) -> Any:
+    return value.strip() if isinstance(value, str) else value
 
 
 class BorrowerFieldsMixin:
@@ -45,7 +84,7 @@ class BorrowerFieldsMixin:
     @field_validator("customer_phone", mode="before", check_fields=False)
     @classmethod
     def _v_phone(cls, v):
-        return _clean_phone(v, "Primary mobile")
+        return _clean_phone(v, "Primary mobile", login=True)   # the borrower signs in with it
 
     @field_validator("alternate_phone", mode="before", check_fields=False)
     @classmethod
@@ -199,43 +238,67 @@ class LoanCreate(BorrowerFieldsMixin, BaseModel):
     guarantor_phone: Optional[str] = None
     guarantor_address: Optional[str] = None
     # Loan amounts
-    loan_amount: float
+    loan_amount: float = Field(..., le=_MAX_AMOUNT)
     # Flat ₹ interest & fee breakdown (replaces interest_document + interest_rate_monthly %)
-    monthly_interest_amount: float = Field(default=0.0, description="Monthly interest in flat ₹ (not %)")
-    field_visit_charge: float = Field(default=0.0, description="Field visit / verification charge ₹")
-    document_fee: float = Field(default=0.0, description="Document fee ₹")
-    processing_fee: float = Field(default=0.0, description="Processing / admin fee ₹")
+    monthly_interest_amount: float = Field(default=0.0, ge=0, le=_MAX_AMOUNT, description="Monthly interest in flat ₹ (not %)")
+    field_visit_charge: float = Field(default=0.0, ge=0, le=_MAX_AMOUNT, description="Field visit / verification charge ₹")
+    document_fee: float = Field(default=0.0, ge=0, le=_MAX_AMOUNT, description="Document fee ₹")
+    processing_fee: float = Field(default=0.0, ge=0, le=_MAX_AMOUNT, description="Processing / admin fee ₹")
     # Dates & repayment
     start_date: str
     closing_date: str
     repayment_frequency: Literal["daily", "weekly", "monthly", "custom"] = "monthly"
-    repayment_amount: Optional[float] = 0.0
+    repayment_amount: Optional[float] = Field(default=0.0, ge=0, le=_MAX_AMOUNT)
     # Preferred language for the post-disbursement SMS
     preferred_language: LanguageCode = "en"
     # Collectors responsible for this borrower (1 to 3, by name)
     assigned_collectors: List[str] = Field(default_factory=list, max_length=3)
 
+    @field_validator("start_date", mode="before")
+    @classmethod
+    def _v_start(cls, v):
+        return _clean_date(v, "Start date")
+
+    @field_validator("closing_date", mode="before")
+    @classmethod
+    def _v_closing(cls, v):
+        return _clean_date(v, "Due date")
+
 
 class LoanPaymentCreate(BaseModel):
-    amount: float = Field(ge=0)
+    amount: float = Field(ge=0, le=_MAX_AMOUNT)
+    # A late fee collected with this payment. Recorded separately: it never reduces the loan balance.
+    penalty_amount: float = Field(default=0.0, ge=0, le=_MAX_AMOUNT)
     payment_method: Literal["Cash", "GPay"]
     payment_date: Optional[str] = None
     collector_name: Optional[str] = None
     collector_phone: Optional[str] = None
-    notes: Optional[str] = None
+    notes: Optional[str] = Field(default=None, max_length=500)
+
+    @field_validator("payment_date", mode="before")
+    @classmethod
+    def _v_date(cls, v):
+        return _clean_timestamp(v, "Payment date")
 
 
 class LoanPaymentUpdate(BaseModel):
-    amount: float = Field(ge=0)
-    payment_method: Literal["Cash", "GPay"] = "Cash"
+    amount: float = Field(ge=0, le=_MAX_AMOUNT)
+    payment_method: Optional[Literal["Cash", "GPay"]] = None      # left out = keep the stored method
+    penalty_amount: Optional[float] = Field(default=None, ge=0, le=_MAX_AMOUNT)
     payment_date: Optional[str] = None
-    notes: Optional[str] = None
+    notes: Optional[str] = Field(default=None, max_length=500)
+
+    @field_validator("payment_date", mode="before")
+    @classmethod
+    def _v_date(cls, v):
+        return _clean_timestamp(v, "Payment date")
 
 
 class LoanPaymentRecord(BaseModel):
     id: str
     loan_id: str
     amount: float
+    penalty_amount: Optional[float] = 0.0
     payment_method: str
     payment_date: str
     collector_name: Optional[str] = None
@@ -285,6 +348,8 @@ class LoanRecord(BaseModel):
     account_number: Optional[str] = None
     preferred_language: Optional[str] = "en"
     assigned_collectors: List[str] = []
+    # Accounts of those collectors. Used for permission checks only; never sent to the app (ids contain phones).
+    assigned_collector_ids: List[str] = Field(default_factory=list, exclude=True)
     # Amounts
     loan_amount: float
     monthly_interest_amount: Optional[float] = 0.0
@@ -294,6 +359,7 @@ class LoanRecord(BaseModel):
     due_amount: float
     collected_amount: float
     pending_amount: float
+    penalty_collected: Optional[float] = 0.0   # late fees received; not part of collected / pending
     status: str
     previous_status: Optional[str] = None
     is_deleted: Optional[bool] = False
@@ -310,6 +376,7 @@ class LoanRecord(BaseModel):
     repayment_frequency: Optional[str] = "monthly"
     repayment_amount: Optional[float] = 0.0
     reminder_schedule: Optional[List[ReminderScheduleEntry]] = []
+    book: Optional[str] = None   # set on a borrower's own loan list: which book (Finance, Fund, ...) holds it
 
 
 class OTPRequest(BaseModel):
@@ -407,15 +474,25 @@ class LoanUpdate(BorrowerFieldsMixin, BaseModel):
 
 class ExpenseCreate(BaseModel):
     category: str = Field(..., min_length=1, max_length=60)
-    amount: float = Field(..., gt=0)
+    amount: float = Field(..., gt=0, le=_MAX_AMOUNT)
     date: str
     description: Optional[str] = Field(default="", max_length=300)
 
+    @field_validator("date", mode="before")
+    @classmethod
+    def _v_date(cls, v):
+        return _clean_date(v, "Date")
+
 
 class CapitalCreate(BaseModel):
-    amount: float = Field(..., gt=0)
+    amount: float = Field(..., gt=0, le=_MAX_AMOUNT)
     date: str
     note: Optional[str] = Field(default="", max_length=300)
+
+    @field_validator("date", mode="before")
+    @classmethod
+    def _v_date(cls, v):
+        return _clean_date(v, "Date")
 
 
 class StaffUpdate(BaseModel):
@@ -424,10 +501,15 @@ class StaffUpdate(BaseModel):
     email: Optional[str] = None
     target: Optional[float] = Field(default=None, ge=0)
 
+    @field_validator("name", mode="before")
+    @classmethod
+    def _v_name(cls, v):
+        return _clean_person_name(v)
+
     @field_validator("phone", mode="before")
     @classmethod
     def _v_phone(cls, v):
-        return None if v is None else _clean_phone(v, "Phone")
+        return None if v is None else _clean_phone(v, "Phone", login=True)
 
 
 class StaffCreate(BaseModel):
@@ -437,10 +519,44 @@ class StaffCreate(BaseModel):
     email: Optional[str] = ""
     target: float = Field(default=0, ge=0)
 
+    @field_validator("name", mode="before")
+    @classmethod
+    def _v_name(cls, v):
+        return _clean_person_name(v)
+
     @field_validator("phone", mode="before")
     @classmethod
     def _v_phone(cls, v):
-        return _clean_phone(v, "Phone")
+        return _clean_phone(v, "Phone", login=True)
+
+
+# ── Organisation details shown to borrowers (how to pay this lender) ───────────
+
+_UPI_RE = re.compile(r"^[A-Za-z0-9.\-_]{2,256}@[A-Za-z][A-Za-z0-9.\-]{1,63}$")
+
+
+class PaymentSettingsUpdate(BaseModel):
+    upi_id: str = Field(default="", max_length=100)
+    payee_name: str = Field(default="", max_length=80)
+    contact_phone: str = Field(default="", max_length=20)
+
+    @field_validator("upi_id", mode="before")
+    @classmethod
+    def _v_upi(cls, v):
+        v = str(v or "").strip()
+        if v and not _UPI_RE.match(v):
+            raise ValueError("UPI ID must look like name@bank")
+        return v
+
+    @field_validator("payee_name", mode="before")
+    @classmethod
+    def _v_payee(cls, v):
+        return str(v or "").strip()
+
+    @field_validator("contact_phone", mode="before")
+    @classmethod
+    def _v_contact(cls, v):
+        return _clean_phone(str(v or ""), "WhatsApp number", login=True) or ""
 
 
 # ── Joining an existing organisation (needs approval) ─────────────────────────
@@ -450,10 +566,50 @@ class JoinRequestCreate(BaseModel):
     organization_code: str = Field(..., min_length=3, max_length=20)
     name: str = Field(..., min_length=2, max_length=100)
 
+    @field_validator("name", mode="before")
+    @classmethod
+    def _v_name(cls, v):
+        return _clean_person_name(v)
+
+
+class CreateAnotherOrgRequest(BaseModel):
+    """A signed-in person starts another organisation of their own (they become its owner)."""
+    organization_name: str = Field(..., min_length=2, max_length=80)
+    admin_name: Optional[str] = Field(default=None, min_length=2, max_length=100)
+
+    @field_validator("organization_name", "admin_name", mode="before")
+    @classmethod
+    def _v_text(cls, v):
+        return _clean_person_name(v)
+
+
+class JoinAnotherRequest(BaseModel):
+    """A signed-in person asks to join another organisation (an admin there must approve)."""
+    organization_code: str = Field(..., min_length=3, max_length=20)
+    name: Optional[str] = Field(default=None, min_length=2, max_length=100)
+
+    @field_validator("name", mode="before")
+    @classmethod
+    def _v_name(cls, v):
+        return _clean_person_name(v)
+
+
+class DeleteOrgRequest(BaseModel):
+    confirm_name: str = Field(..., min_length=1, max_length=80)    # the organisation's name, typed by the owner
+
+
+class RestoreOrgRequest(BaseModel):
+    reason: str = Field(..., min_length=3, max_length=300)
+
 
 class JoinRequestApprove(BaseModel):
     role: Literal["collector", "admin"] = "collector"
     name: Optional[str] = Field(default=None, min_length=2, max_length=100)
+
+    @field_validator("name", mode="before")
+    @classmethod
+    def _v_name(cls, v):
+        return _clean_person_name(v)
 
 
 # ── Subscriptions ──────────────────────────────────────────────────────────────

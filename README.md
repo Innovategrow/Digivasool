@@ -116,5 +116,42 @@ service.
 ## Tests
 
 ```bash
-cd backend && .venv/bin/python tests/test_api.py
+# Backend, on a throw-away SQLite database (fast; run before every push)
+cd backend && .venv/bin/python -m pytest tests -q
+
+# Backend on REAL Postgres (production runs on Postgres; run before every deploy).
+# Use a local database whose name contains "test" — these suites drop and recreate its tables.
+createdb api_test
+RLS_TEST_DATABASE_URL=postgresql://postgres@127.0.0.1:5432/api_test .venv/bin/python -m pytest \
+  tests/test_api_postgres.py tests/test_pg_pool.py tests/test_rls_postgres.py -q
+for m in test_multitenant test_role_preview test_subscription test_integrity_fixes test_gaps_closed; do   # fresh tables per module
+  psql api_test -c 'DROP TABLE IF EXISTS documents, files, schema_migrations CASCADE'
+  MT_TEST_DATABASE_URL=postgresql://postgres@127.0.0.1:5432/api_test .venv/bin/python -m pytest tests/$m.py -q
+done
+
+# Web app
+cd web && npm run lint && npm run build
 ```
+
+The SQLite suite alone does not catch Postgres-only problems: in December 2026 every document update
+crashed on Postgres (production) while all SQLite tests passed. `tests/test_api_postgres.py` now covers
+recording, editing and deleting payments, closing, restoring and staff edits on Postgres.
+
+### One-off data tidy-ups (`backend/scripts/maintenance.py`, report only unless `--apply`)
+
+- `phones`: staff saved as `0XXXXXXXXXX` / `0091…` could never sign in; moves them to the canonical number.
+- `collector-ids`: links older loans and payments to collector accounts (rename-proof); run after `phones`.
+
+### Android app
+
+`npm run android:sync` builds the web app for the app and registers the Capacitor plugins (App: back button;
+Filesystem + Share: PDFs, Excel and receipts are saved through the share sheet, because a WebView can't
+download or print). Build the APK with `npm run android:apk` on a machine with the Android SDK, and test file
+saving, the camera and the back button on a real phone before publishing.
+
+### Repairing payments saved during the 22–24 Dec 2026 outage
+
+Payments recorded in production while that bug was live were saved but never added to their loan, and
+retries saved extra rows. Do not delete them in the app (it would subtract money that was never added).
+Review them with `cd backend && .venv/bin/python scripts/repair_payments.py` (report only), then apply
+`--keep <payment_id>` (real payment) or `--discard <payment_id>` (duplicate / failed attempt) per row.

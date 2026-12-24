@@ -66,10 +66,17 @@ export default function Subscription() {
   }, [fetchAll, refresh]);
 
   if (user.member_role !== 'OWNER') return <Navigate to="/" replace />;
-  if (!sub) return <div className="card">Loading…</div>;
+  if (!sub) return (
+    <div className="card" style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+      <span style={{ flex: 1 }}>Loading your subscription…</span>
+      <button type="button" className="btn btn-secondary btn-sm" onClick={() => refresh()}>Retry</button>
+    </div>
+  );
 
   const [label, tone] = STATE_LABEL[sub.state] || ['—', 'gray'];
   const isExempt = sub.state === 'exempt';
+  // Full access with no end date: buying a plan would only replace it with one that ends
+  const isOpenEnded = sub.state === 'grandfathered';
   const needsPlan = sub.read_only || sub.state === 'trial';
 
   async function afterPayment() {
@@ -139,6 +146,8 @@ export default function Subscription() {
         <div className="sub-row"><span className="sub-muted">Status</span><span className={`badge badge-${tone}`}>{label}</span></div>
         {isExempt ? (
           <div className="sub-free"><InfinityIcon size={22} /><div><strong>Lifetime Free Access</strong><div className="sub-muted">No payment is needed for this organisation.</div></div></div>
+        ) : isOpenEnded ? (
+          <div className="sub-free"><InfinityIcon size={22} /><div><strong>Full access, no end date</strong><div className="sub-muted">This organisation was set up before subscriptions. No payment is needed.</div></div></div>
         ) : (
           <>
             <div className="sub-row"><span className="sub-muted">Current plan</span><strong>{sub.plan_name || '—'}</strong></div>
@@ -155,7 +164,7 @@ export default function Subscription() {
         )}
       </div>
 
-      {!isExempt && (
+      {!isExempt && !isOpenEnded && (
         <>
           <div className="sub-section-title"><CalendarClock size={16} /> {needsPlan ? 'Choose a plan' : 'Renew early'}</div>
           {!sub.payments_enabled && <div className="card sub-muted">Online payments are not switched on yet. Please contact support.</div>}

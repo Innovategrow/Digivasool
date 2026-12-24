@@ -1,4 +1,5 @@
 import contextvars
+from contextlib import asynccontextmanager
 import logging
 import mimetypes
 import os
@@ -10,7 +11,7 @@ import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, List, Optional
 from datetime import datetime, timezone
-from uuid import uuid4
+from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from fastapi import BackgroundTasks, Depends, FastAPI, File, Header, HTTPException, Request, UploadFile
 from fastapi.exceptions import RequestValidationError
@@ -28,9 +29,12 @@ import identity
 import subscriptions
 from subscriptions import SubscriptionError
 from db import (
+    IST,
     LEGACY_ORG_ID,
     OrgContextError,
     as_org,
+    atomic,
+    ist_now,
     get_current_org,
     reset_current_org,
     set_current_org,
@@ -53,12 +57,7 @@ from db import (
     get_idempotent_response,
     get_loan_payments_db,
     get_collector_payments_db,
-    is_admin_phone_allowed_db,
-    get_admin_display_name_db,
-    create_admin_access_request_db,
-    get_pending_admin_access_requests_db,
     normalize_phone,
-    resolve_admin_access_request_db,
     save_idempotent_response,
 )
 from schemas import (
@@ -93,6 +92,11 @@ from schemas import (
     BorrowerOTPRequest,
     BorrowerOTPVerify,
     LoanMergeRequest,
+    PaymentSettingsUpdate,
+    CreateAnotherOrgRequest,
+    JoinAnotherRequest,
+    DeleteOrgRequest,
+    RestoreOrgRequest,
     CreateOrderRequest,
     RenewRequest,
     VerifyPaymentRequest,
@@ -125,7 +129,13 @@ if not os.path.isabs(UPLOAD_DIR):
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024
 
 # --- APP INIT ---
-app = FastAPI(title="DigiVasool API", description="3-Role Money Lending Tracker")
+@asynccontextmanager
+async def _lifespan(_app):
+    on_startup()          # defined below; runs once before the first request
+    yield
+
+
+app = FastAPI(title="DigiVasool API", description="3-Role Money Lending Tracker", lifespan=_lifespan)
 
 _cors_origins = [o.strip() for o in os.environ.get("CORS_ORIGINS", "*").split(",") if o.strip()]
 # The Capacitor Android/iOS app serves the web app from these origins. Auth is a bearer token (no
@@ -179,16 +189,21 @@ def _path_belongs_to(org: str, path: str) -> bool:
 
 @app.get("/uploads/{file_path:path}", include_in_schema=False)
 def serve_upload(file_path: str, request: Request):
+    # No "..", "." or empty segments: a path must name a file inside its organisation's folder
+    if any(part in ("", ".", "..") for part in file_path.replace("\\", "/").split("/")):
+        raise HTTPException(status_code=404, detail="Not found")
     org = None
     q = request.query_params
     if q.get("s") and q.get("o") and q.get("e", "").isdigit():
         if int(q["e"]) >= time.time() and _hmac.compare_digest(q["s"], _upload_sig(q["o"], file_path, int(q["e"]))):
             org = q["o"]
     if org is None:
-        try:
-            org = get_current_org()  # set by TenantMiddleware from a verified Bearer token
-        except OrgContextError:
-            raise HTTPException(status_code=401, detail="Please log in to view this file.")
+        # A session token must still belong to an active membership (a removed collector or a logged-out
+        # device loses access at once), and staff files (proofs, KYC) are never served to borrower sessions.
+        user = get_current_user(request.headers.get("authorization"))
+        if user["role"] == "borrower":
+            raise HTTPException(status_code=403, detail="Not allowed")
+        org = user["org_id"]
     if not _path_belongs_to(org, file_path):
         raise HTTPException(status_code=404, detail="Not found")
     with as_org(org):
@@ -343,6 +358,8 @@ class SubscriptionMiddleware:
     def _exempt_path(cls, method: str, path: str) -> bool:
         if path.startswith("/api/organizations/join-requests/") and path.endswith("/approve"):
             return False                                                       # adding a person is a write
+        if path.startswith("/api/auth/borrower/"):
+            return False                                                       # part of adding a borrower (and a paid SMS)
         return (path.startswith(cls.ALWAYS_ALLOWED)
                 or path == "/api/admin/sheet-backup/sync"                      # a backup, not a financial write
                 or (method == "DELETE" and path.startswith("/api/staff/")))    # removing someone's access is always allowed
@@ -368,7 +385,6 @@ app.add_middleware(TenantMiddleware)
 app.add_middleware(GZipMiddleware, minimum_size=1000)
 
 
-@app.on_event("startup")
 def on_startup():
     if _env_flag("OTP_DEV_MODE") and os.environ.get("ENVIRONMENT", "").lower() == "production":
         raise RuntimeError("OTP_DEV_MODE must be false when ENVIRONMENT=production (it returns OTPs to the caller).")
@@ -473,8 +489,10 @@ def _write_audit(actor: str, action: str, detail: str = ""):
 
 
 def _build_whatsapp_url(phone: str, message: str) -> str:
-    """Build a wa.me deep-link with a pre-filled message."""
-    clean_phone = phone.replace("+", "").replace(" ", "").replace("-", "")
+    """Build a wa.me deep-link with a pre-filled message. wa.me needs the country code, so a 10-digit
+    Indian number (however it was typed) becomes 91XXXXXXXXXX."""
+    local = normalize_phone(phone)
+    clean_phone = f"91{local}" if len(local) == 10 else "".join(ch for ch in phone if ch.isdigit())
     return f"https://wa.me/{clean_phone}?text={urllib.parse.quote(message)}"
 
 
@@ -484,14 +502,17 @@ def _build_sms_url(phone: str, message: str) -> str:
 
 
 def _generate_unique_account_number(db) -> str:
-    """3-digit unique borrower account number, checked against existing loans."""
+    """Unique borrower account number, checked against existing loans: 3 digits while any are free, then
+    4 digits, and so on (deleted and merged borrowers keep their numbers, so a book can outgrow 1000)."""
     import random
 
     existing = {doc.to_dict().get("account_number") for doc in db.collection("loans").get()}
-    candidates = [f"{n:03d}" for n in range(1000) if f"{n:03d}" not in existing]
-    if not candidates:
-        raise HTTPException(status_code=400, detail="All 3-digit account numbers are in use")
-    return random.choice(candidates)
+    for width in range(3, 9):
+        candidates = [f"{n:0{width}d}" for n in range(10 ** (width - 1) if width > 3 else 0, 10 ** width)
+                      if f"{n:0{width}d}" not in existing]
+        if candidates:
+            return random.choice(candidates)
+    raise HTTPException(status_code=400, detail="No free account numbers left")
 
 
 def _staff_members(role: Optional[str] = None) -> List[Dict[str, Any]]:
@@ -523,7 +544,25 @@ def _is_archived(loan: Dict[str, Any]) -> bool:
     return bool(loan.get("is_deleted")) or loan.get("status") in {"deleted", "merged"}
 
 
+def _money(value: Any) -> float:
+    """Rupees rounded to paise, so sums like 140.94 + 83.38 + ... never leave 0.00000000001 'pending'."""
+    try:
+        return round(float(value or 0), 2)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _status_for(pending: Any) -> str:
+    """A loan is closed exactly when nothing is left to pay; money owed again re-opens it."""
+    return "closed" if _money(pending) <= 0 else "active"
+
+
+_KYC_FIELDS = ("aadhaar_number", "photo_url", "signature_url", "guarantor_name", "guarantor_phone", "guarantor_address")
+
+
 def _borrower_loans_for_phone(phone: str) -> List[Dict[str, Any]]:
+    """Live loans of the active book whose primary or alternate mobile is `phone`. A loan matched only by its
+    alternate mobile is marked `_via_alternate` (that person must not see the borrower's KYC details)."""
     target = normalize_phone(phone)
     if not target:
         return []
@@ -533,8 +572,11 @@ def _borrower_loans_for_phone(phone: str) -> List[Dict[str, Any]]:
         l.setdefault("id", doc.id)
         if _is_archived(l):
             continue
-        if target in {normalize_phone(l.get("customer_phone", "")), normalize_phone(l.get("alternate_phone", ""))}:
+        primary = normalize_phone(l.get("customer_phone", ""))
+        if target == primary:
             matches.append(l)
+        elif target == normalize_phone(l.get("alternate_phone", "")):
+            matches.append({**l, "_via_alternate": True})
     return matches
 
 
@@ -565,9 +607,28 @@ def _clean_collectors(names: Optional[List[str]], required: bool = False) -> Lis
     return sorted(cleaned, key=str.lower)
 
 
+def _collector_ids(names: List[str]) -> List[str]:
+    """Account (membership) ids of the named active collectors of this organisation. Assignments and payments are
+    checked by these ids, so a rename or a namesake can never move someone's borrowers or collections."""
+    by_name = {m["name"].strip().lower(): m["id"] for m in identity.org_memberships(get_current_org())
+               if m["role"] == identity.COLLECTOR}
+    return [by_name[n.strip().lower()] for n in names or [] if n and n.strip().lower() in by_name]
+
+
 def _is_assigned(loan: Dict[str, Any], user: Dict[str, Any]) -> bool:
-    mine = (user.get("name") or "").strip().lower()
+    ids = loan.get("assigned_collector_ids") or []
+    if ids:
+        return bool(user.get("membership_id")) and user["membership_id"] in ids
+    mine = (user.get("name") or "").strip().lower()       # records from before ids were stored
     return mine in {(n or "").strip().lower() for n in loan.get("assigned_collectors") or []}
+
+
+def _owns_payment(payment: Dict[str, Any], user: Dict[str, Any]) -> bool:
+    """Did this person record the payment? By account id when stored, by name for older payments."""
+    mid = payment.get("collector_membership_id")
+    if mid:
+        return mid == user.get("membership_id")
+    return payment.get("collector_name") == user["name"]
 
 
 def _assert_collector_assigned(user: Dict[str, Any], loan: Dict[str, Any]):
@@ -599,12 +660,16 @@ def _otp_on_screen(contact: str) -> bool:
     return today <= until and (until - today).days <= OTP_SCREEN_MAX_DAYS
 
 
-def _otp_response(otp: str, contact: str, extra: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-    on_screen = OTP_DEV_MODE or _otp_on_screen(contact)
+def _otp_response(otp: str, contact: str, extra: Optional[Dict[str, Any]] = None,
+                  purpose: str = "login") -> Dict[str, Any]:
+    # The on-screen stop-gap is for the listed person's own LOGIN only, never for verifying a borrower's phone
+    on_screen = OTP_DEV_MODE or (purpose == "login" and _otp_on_screen(contact))
     if on_screen and not OTP_DEV_MODE:
         print(f"WARNING: login code for {normalize_phone(contact)} shown on screen (OTP_SCREEN_PHONES)")
-    else:
+    elif purpose == "login":
         send_otp_sms(contact, otp)
+    else:
+        send_otp_sms(contact, otp, purpose)
     body = {"status": "otp_sent", "message": "OTP sent", "dev_mode": on_screen}
     if on_screen:
         body["dev_otp"] = otp
@@ -668,7 +733,7 @@ def _client_ip(request: Request) -> str:
 
 
 @app.post("/api/auth/request-otp")
-async def request_otp(body: OTPRequest, request: Request):
+def request_otp(body: OTPRequest, request: Request):
     """Step 1: send an OTP to any valid mobile number (an unknown number may register a new organisation)."""
     contact = body.contact.strip()
     if len(normalize_phone(contact)) != 10:
@@ -681,7 +746,7 @@ async def request_otp(body: OTPRequest, request: Request):
 
 
 @app.post("/api/auth/verify-otp")
-async def verify_otp(body: OTPVerify, request: Request):
+def verify_otp(body: OTPVerify, request: Request):
     """Step 2: verify the OTP. Returns a session (one membership), an organisation choice (several),
     or a registration token (none)."""
     contact = body.contact.strip()
@@ -702,7 +767,7 @@ async def verify_otp(body: OTPVerify, request: Request):
 
 
 @app.post("/api/organizations/select")
-async def select_organization(body: SelectOrgRequest):
+def select_organization(body: SelectOrgRequest):
     """Choose one of the organisations the verified phone belongs to (membership re-checked here)."""
     claims = decode_token(body.selection_token, "select")
     if not claims:
@@ -712,12 +777,13 @@ async def select_organization(body: SelectOrgRequest):
 
 
 @app.post("/api/organizations/register")
-async def register_organization(body: RegisterOrgRequest):
+def register_organization(body: RegisterOrgRequest):
     """Create a new organisation; the verified phone becomes its OWNER (first admin)."""
     claims = decode_token(body.registration_token, "register") or decode_token(body.registration_token, "select")
     if not claims:
         raise HTTPException(status_code=401, detail="This step expired. Please verify your number again.")
     phone = claims["phone_number"]
+    _assert_may_create_org(phone)
     if not identity.consume_token(claims):      # one verified phone = one registration (no replaying the token)
         raise HTTPException(status_code=401, detail="This step was already used. Please verify your number again.")
     try:
@@ -732,8 +798,48 @@ async def register_organization(body: RegisterOrgRequest):
     return _login_response({**member, "organization_name": org["organization_name"]}, phone)
 
 
+MAX_OWNED_ORGS = 3   # organisations one phone may own (each new one starts a free trial); exempt numbers have no limit
+
+
+def _assert_may_create_org(phone: str):
+    if subscriptions.is_exempt_phone(phone):
+        return
+    limit = int(os.environ.get("MAX_ORGS_PER_OWNER", MAX_OWNED_ORGS) or MAX_OWNED_ORGS)
+    owned = [m for m in identity.staff_memberships_for_phone(phone) if m.get("role") == identity.OWNER]
+    if len(owned) >= limit:
+        raise HTTPException(status_code=400, detail=f"You already own {len(owned)} organisations, the most one number can own.")
+
+
+@app.post("/api/organizations/create-another")
+def create_another_organization(body: CreateAnotherOrgRequest, user=Depends(get_current_user)):
+    """A signed-in person (staff or borrower) starts their own organisation, without signing in again.
+    Returns a session for the new organisation."""
+    phone = user["phone"]
+    _assert_may_create_org(phone)
+    try:
+        org = identity.create_org(body.organization_name, phone, body.admin_name or user["name"])
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    member = identity.get_membership(identity.membership_id(org["id"], phone))
+    return _login_response({**member, "organization_name": org["organization_name"]}, phone)
+
+
+@app.post("/api/organizations/join-another")
+def join_another_organization(body: JoinAnotherRequest, user=Depends(get_current_user)):
+    """A signed-in person asks to join another organisation. No access until an admin there approves."""
+    phone = user["phone"]
+    if not otp_store.allow(f"join:{normalize_phone(phone)}", 5, 3600):
+        raise HTTPException(status_code=429, detail="Too many requests. Please try again later.")
+    try:
+        req = identity.create_join_request(body.organization_code.strip().upper(), phone, body.name or user["name"])
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return {"status": "pending", "organization_name": req["organization_name"],
+            "message": f"Your request was sent to {req['organization_name']}. It appears under Switch organisation once an admin approves it."}
+
+
 @app.post("/api/organizations/join-request")
-async def request_to_join(body: JoinRequestCreate):
+def request_to_join(body: JoinRequestCreate):
     """A verified phone asks to join an existing organisation. It gets NO access: an admin/owner of that
     organisation must approve it first (they see it under Notifications)."""
     claims = decode_token(body.registration_token, "register") or decode_token(body.registration_token, "select")
@@ -751,14 +857,14 @@ async def request_to_join(body: JoinRequestCreate):
 
 
 @app.get("/api/organizations/join-requests")
-async def list_join_requests(user=Depends(require_admin)):
+def list_join_requests(user=Depends(require_admin)):
     """People waiting for approval to join YOUR organisation."""
     return [{"id": r["id"], "name": r["name"], "phone": r["phone"], "requested_at": r["requested_at"]}
             for r in identity.pending_join_requests(user["org_id"])]
 
 
 @app.post("/api/organizations/join-requests/{request_id}/approve")
-async def approve_join_request(request_id: str, body: JoinRequestApprove, user=Depends(require_admin)):
+def approve_join_request(request_id: str, body: JoinRequestApprove, user=Depends(require_admin)):
     """Approve as a collector (any admin) or as an admin (owner only). Creates the normal membership."""
     role = identity.ADMIN if body.role == "admin" else identity.COLLECTOR
     _assert_can_manage(user, role)
@@ -766,8 +872,8 @@ async def approve_join_request(request_id: str, body: JoinRequestApprove, user=D
     if not req or req.get("status") != "pending":
         raise HTTPException(status_code=404, detail="Request not found")
     name = (body.name or req["name"]).strip()
-    if role == identity.COLLECTOR and any(p["name"].strip().lower() == name.lower() for p in _all_collectors()):
-        raise HTTPException(status_code=400, detail="A collector with this name already exists. Give them a different name.")
+    if _name_taken(name):
+        raise HTTPException(status_code=400, detail="Someone in your team already has this name. Give them a different name.")
     try:
         member = identity.resolve_join_request(user["org_id"], request_id, True, user["name"], role, name)
     except KeyError:
@@ -781,7 +887,7 @@ async def approve_join_request(request_id: str, body: JoinRequestApprove, user=D
 
 
 @app.post("/api/organizations/join-requests/{request_id}/deny")
-async def deny_join_request(request_id: str, user=Depends(require_admin)):
+def deny_join_request(request_id: str, user=Depends(require_admin)):
     try:
         req = identity.resolve_join_request(user["org_id"], request_id, False, user["name"])
     except KeyError:
@@ -791,28 +897,45 @@ async def deny_join_request(request_id: str, user=Depends(require_admin)):
 
 
 @app.get("/api/organizations/my-memberships")
-async def my_memberships(user=Depends(get_current_user)):
+def my_memberships(user=Depends(get_current_user)):
     """Every organisation this phone belongs to (powers the Switch organisation screen)."""
     return [{**_org_summary(m), "current": m["org_id"] == user["org_id"] and identity.app_role(m["role"]) == user["role"]}
             for m in identity.all_memberships_for_phone(user["phone"])]
 
 
 @app.post("/api/organizations/switch")
-async def switch_organization(body: SwitchOrgRequest, user=Depends(get_current_user)):
+def switch_organization(body: SwitchOrgRequest, user=Depends(get_current_user)):
     """Move to another organisation you belong to - verified on the server from your session's phone."""
     return _login_response(_matching_member(user["phone"], body.organization_id, body.role), user["phone"])
 
 
 @app.get("/api/organizations/current")
-async def current_organization(user=Depends(get_current_user)):
+def current_organization(user=Depends(get_current_user)):
     org = identity.get_org(user["org_id"]) or {}
     return {"id": user["org_id"], "organization_name": org.get("organization_name", ""),
             "status": org.get("status", ""), "role": user["role"], "member_role": user["member_role"],
-            "name": user["name"], "phone": user["phone"]}
+            "name": user["name"], "phone": user["phone"],
+            # Shown to borrowers on "Pay now". Empty until an admin sets them: the app then offers no UPI payment.
+            "payment_settings": _payment_settings(org)}
+
+
+def _payment_settings(org: Dict[str, Any]) -> Dict[str, str]:
+    saved = org.get("payment_settings") or {}
+    return {"upi_id": saved.get("upi_id", ""), "payee_name": saved.get("payee_name", "") or org.get("organization_name", ""),
+            "contact_phone": saved.get("contact_phone", "")}
+
+
+@app.put("/api/organizations/payment-settings")
+def update_payment_settings(body: PaymentSettingsUpdate, user=Depends(require_admin)):
+    """Where this organisation's borrowers send UPI payments, and the WhatsApp number they can message."""
+    identity.set_org_payment_settings(user["org_id"], body.model_dump())
+    _write_audit(user["name"], "PAYMENT_SETTINGS_UPDATED",
+                 f"Borrower payment details set (UPI {'on' if body.upi_id else 'off'})")
+    return _payment_settings(identity.get_org(user["org_id"]) or {})
 
 
 @app.post("/api/auth/refresh")
-async def refresh_session(user=Depends(get_current_user)):
+def refresh_session(user=Depends(get_current_user)):
     """Swap a still-valid session for a fresh one (sliding expiry); membership is re-verified."""
     member = _matching_member(user["phone"], user["org_id"], user["member_role"])
     org = identity.get_org(user["org_id"]) or {}
@@ -820,9 +943,11 @@ async def refresh_session(user=Depends(get_current_user)):
 
 
 @app.post("/api/auth/logout")
-async def logout(user=Depends(get_current_user)):
+def logout(user=Depends(get_current_user)):
     """End this membership's sessions on the server (every device signed in as it)."""
-    if user["role"] != "borrower" and user["membership_id"]:
+    if user["role"] == "borrower":
+        identity.revoke_borrower_sessions(user["org_id"], user["phone"])   # every device of this borrower
+    elif user["membership_id"]:
         identity.revoke_sessions(user["membership_id"])
         identity.clear_cache()
     _write_audit(user["name"], "LOGOUT", "Logged out")
@@ -830,39 +955,54 @@ async def logout(user=Depends(get_current_user)):
 
 
 @app.post("/api/organizations/request-deletion")
-async def request_organization_deletion(user=Depends(require_owner)):
+def request_organization_deletion(body: DeleteOrgRequest, user=Depends(require_owner)):
     """Owner asks for the organisation to be deleted. Nothing is erased: the organisation is locked
-    (nobody can log in) and the operator completes the deletion after the retention period."""
-    identity.set_org_status(user["org_id"], "deletion_requested")
+    (nobody can log in) and the operator completes the deletion after the retention period, or restores it.
+    The owner must type the organisation's name, so a mis-tap or a borrowed phone can't lock everyone out."""
+    org = identity.get_org(user["org_id"]) or {}
+    if body.confirm_name.strip().lower() != (org.get("organization_name") or "").strip().lower():
+        raise HTTPException(status_code=400, detail="Type the organisation's name exactly to confirm.")
+    identity.set_org_status(user["org_id"], "deletion_requested", deletion_requested_at=_now(),
+                            deletion_requested_by=user["phone"])
     _write_audit(user["name"], "ORG_DELETION_REQUESTED", "Organisation locked pending deletion")
     return {"status": "deletion_requested",
             "message": "Your organisation is locked. Contact support to restore it within 30 days, after which its data is erased."}
 
 
 @app.post("/api/account/delete")
-async def delete_my_account(user=Depends(get_current_user)):
+def delete_my_account(user=Depends(get_current_user)):
     """Remove YOUR access to this organisation (Play Store account-deletion path). The owner must
     transfer ownership or delete the organisation instead. Business records are kept (they belong to the organisation)."""
     if user["member_role"] == identity.OWNER:
         raise HTTPException(status_code=400, detail="You are the owner. Delete the organisation instead, or make someone else the owner first.")
     if user["role"] == "borrower":
         raise HTTPException(status_code=400, detail="Borrower records belong to the lender. Ask them to remove your data.")
-    identity.update_membership(user["membership_id"], status="inactive", removed_at=_now(), removed_by="self")
-    identity.clear_cache()
+    with db_lock:
+        if user["member_role"] == identity.COLLECTOR:
+            _release_collector(user["name"], user["membership_id"])   # never leave a borrower with no collector
+        identity.update_membership(user["membership_id"], status="inactive", removed_at=_now(), removed_by="self")
+        identity.revoke_sessions(user["membership_id"])
+        identity.clear_cache()
     _write_audit(user["name"], "ACCOUNT_DELETED", "Member removed their own access")
     return {"status": "ok"}
 
 
 @app.post("/api/auth/borrower/send-otp")
-async def borrower_send_otp(body: BorrowerOTPRequest, user=Depends(require_admin)):
-    """Send OTP to a borrower's phone for verification during registration."""
+def borrower_send_otp(body: BorrowerOTPRequest, user=Depends(require_admin)):
+    """Send a code to a borrower's phone so the admin can confirm the number while registering them.
+    Every call is a paid SMS, so it is limited per target phone and per organisation."""
     phone = body.phone.strip()
+    if len(normalize_phone(phone)) != 10:
+        raise HTTPException(status_code=400, detail="Enter a valid 10-digit mobile number.")
+    if not (otp_store.allow(f"verify-phone:{normalize_phone(phone)}", 3)
+            and otp_store.allow(f"verify-org:{user['org_id']}", 30, window=86400)):
+        raise HTTPException(status_code=429, detail="Too many verification codes sent. Please try again later.")
     otp = otp_store.generate_and_store(_otp_key("verify", phone))
-    return _otp_response(otp, phone)
+    return _otp_response(otp, phone, purpose="verify")
 
 
 @app.post("/api/auth/borrower/verify-otp")
-async def borrower_verify_otp(body: BorrowerOTPVerify, user=Depends(require_admin)):
+def borrower_verify_otp(body: BorrowerOTPVerify, user=Depends(require_admin)):
     """Verify OTP for borrower phone verification."""
     phone = body.phone.strip()
     if not otp_store.verify(_otp_key("verify", phone), body.otp):
@@ -900,7 +1040,7 @@ def _save_upload(file: UploadFile, folder: str) -> str:
 
 
 @app.post("/api/loans/upload-proof")
-async def upload_proof(loan_id: str, file: UploadFile = File(...), user=Depends(require_role("admin", "collector"))):
+def upload_proof(loan_id: str, file: UploadFile = File(...), user=Depends(require_role("admin", "collector"))):
     """Upload a proof document for a loan/user."""
     if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", loan_id or ""):
         raise HTTPException(status_code=400, detail="Invalid loan id")
@@ -912,7 +1052,7 @@ async def upload_proof(loan_id: str, file: UploadFile = File(...), user=Depends(
 
 
 @app.post("/api/payments/{payment_id}/proof")
-async def upload_payment_proof(payment_id: str, file: UploadFile = File(...), user=Depends(require_role("admin", "collector"))):
+def upload_payment_proof(payment_id: str, file: UploadFile = File(...), user=Depends(require_role("admin", "collector"))):
     """Attach a proof image/PDF (e.g. a GPay screenshot the borrower shared) to a specific payment."""
     db = get_db_client()
     payment_ref = db.collection("loan_payments").document(payment_id)
@@ -920,7 +1060,7 @@ async def upload_payment_proof(payment_id: str, file: UploadFile = File(...), us
     if not payment_doc.exists:
         raise HTTPException(status_code=404, detail="Payment not found")
     payment = payment_doc.to_dict()
-    if user["role"] == "collector" and payment.get("collector_name") != user["name"]:
+    if user["role"] == "collector" and not _owns_payment(payment, user):
         raise HTTPException(status_code=403, detail="You can only attach proof to your own collections")
     if file.content_type not in ALLOWED_PROOF_TYPES:
         raise HTTPException(status_code=400, detail="Only image or PDF files are allowed")
@@ -941,7 +1081,7 @@ async def upload_payment_proof(payment_id: str, file: UploadFile = File(...), us
 # ==============================
 
 @app.get("/api/books")
-async def get_books(user=Depends(require_role("admin", "collector"))):
+def get_books(user=Depends(require_role("admin", "collector"))):
     return list_books()
 
 
@@ -970,7 +1110,7 @@ def sheet_backup_sync(force: bool = False, user=Depends(require_admin)):
 
 
 @app.post("/api/books")
-async def add_book(body: dict, user=Depends(require_admin)):
+def add_book(body: dict, user=Depends(require_admin)):
     try:
         book = create_book(body.get("name", ""))
     except ValueError as e:
@@ -983,36 +1123,8 @@ async def add_book(body: dict, user=Depends(require_admin)):
 # ADMIN ACCESS REQUESTS
 # ==============================
 
-@app.get("/api/admin/access-requests")
-async def list_admin_access_requests(user=Depends(require_admin)):
-    """Pending admin-login requests from unrecognized phone numbers, awaiting approval."""
-    return get_pending_admin_access_requests_db()
-
-
-@app.post("/api/admin/access-requests/{request_id}/approve")
-async def approve_admin_access_request(request_id: str, user=Depends(require_admin)):
-    record = resolve_admin_access_request_db(request_id, approve=True, resolved_by=user["name"])
-    if not record:
-        raise HTTPException(status_code=404, detail="Request not found")
-    _write_audit(user["name"], "ADMIN_ACCESS_APPROVED", f"Approved admin access for {record['name']} ({record['phone']})")
-    return {"status": "success", "data": record}
-
-
-@app.post("/api/admin/access-requests/{request_id}/deny")
-async def deny_admin_access_request(request_id: str, user=Depends(require_admin)):
-    record = resolve_admin_access_request_db(request_id, approve=False, resolved_by=user["name"])
-    if not record:
-        raise HTTPException(status_code=404, detail="Request not found")
-    _write_audit(user["name"], "ADMIN_ACCESS_DENIED", f"Denied admin access for {record['name']} ({record['phone']})")
-    return {"status": "success", "data": record}
-
-
-# ==============================
-# CORE LEDGER ROUTES
-# ==============================
-
 @app.post("/api/transactions/", response_model=TransactionResponse)
-async def create_transaction(
+def create_transaction(
     tx: TransactionCreate,
     background_tasks: BackgroundTasks,
     user=Depends(require_admin)
@@ -1057,26 +1169,26 @@ async def create_transaction(
 
 
 @app.get("/api/dashboard/", response_model=DashboardSummaryResponse)
-async def get_dashboard_summary(user=Depends(require_role("admin", "collector"))):
+def get_dashboard_summary(user=Depends(require_role("admin", "collector"))):
     """Return overview summary including today's collections and by-collector breakdown."""
     # A collector only ever sees their own numbers, never other collectors' totals or the organisation ledger.
     return DashboardSummaryResponse(**get_dashboard_summary_db(user["name"] if user["role"] == "collector" else None))
 
 
 @app.get("/api/admin/lendings/", response_model=List[AdminLendingRecord])
-async def get_admin_lending_view(admin_user=Depends(require_admin)):
+def get_admin_lending_view(admin_user=Depends(require_admin)):
     """Admin-only lending view with interest rate and reminder schedules."""
     return [AdminLendingRecord(**row) for row in get_admin_lendings_db()]
 
 
 @app.get("/api/collectors/")
-async def get_collectors(user=Depends(require_role("admin", "collector"))):
+def get_collectors(user=Depends(require_role("admin", "collector"))):
     """Collector names in your organisation (phone numbers are not exposed)."""
     return sorted(({"name": c["name"]} for c in _all_collectors()), key=lambda c: c["name"].lower())
 
 
 @app.get("/api/admin/audit-log")
-async def get_audit_log(limit: int = 30, user=Depends(require_admin)):
+def get_audit_log(limit: int = 30, user=Depends(require_admin)):
     """Most recent audit entries (who did what, when)."""
     rows = [d.to_dict() for d in get_db_client().collection("audit_log").get()]
     rows.sort(key=lambda r: r.get("created_at", ""), reverse=True)
@@ -1119,8 +1231,60 @@ def _assert_can_manage(user: Dict[str, Any], target_role: str):
         raise HTTPException(status_code=403, detail="Only the organisation owner can add, edit or remove admins")
 
 
+def _name_taken(name: str, except_membership: Optional[str] = None) -> bool:
+    """Payments and borrower assignments refer to staff by name, so two active people may not share one."""
+    key = (name or "").strip().lower()
+    return any(m["name"].strip().lower() == key and m["id"] != except_membership
+               for m in identity.org_memberships(get_current_org()))
+
+
+def _collector_loans_everywhere(name: str, membership_id: str = "") -> List[tuple]:
+    """(loan document, assigned names, archived?) for every loan in EVERY book that lists this collector."""
+    key, found = (name or "").strip().lower(), []
+    for book in [b["id"] for b in list_books()]:
+        tok = set_current_business(book)
+        try:
+            for d in get_db_client().collection("loans").get():
+                l = d.to_dict()
+                names = l.get("assigned_collectors") or []
+                if any((n or "").strip().lower() == key for n in names) or \
+                        (membership_id and membership_id in (l.get("assigned_collector_ids") or [])):
+                    found.append((d, names, _is_archived(l)))
+        finally:
+            reset_current_business(tok)
+    return found
+
+
+def _release_collector(name: str, membership_id: str = ""):
+    """Before someone stops being a collector: refuse while they are the ONLY collector of a live borrower
+    (in any book); otherwise take them off every borrower."""
+    key = (name or "").strip().lower()
+    assigned = _collector_loans_everywhere(name, membership_id)
+    stuck = [d.to_dict().get("customer_name", d.id) for d, names, archived in assigned if len(names) <= 1 and not archived]
+    if stuck:
+        shown = ", ".join(stuck[:3]) + (f" and {len(stuck) - 3} more" if len(stuck) > 3 else "")
+        raise HTTPException(status_code=400, detail=f"Reassign these borrowers to another collector first: {shown}")
+    for d, names, _ in assigned:
+        ids = d.to_dict().get("assigned_collector_ids") or []
+        d.reference.update({"assigned_collectors": [n for n in names if (n or "").strip().lower() != key],
+                            "assigned_collector_ids": [i for i in ids if i != membership_id]})
+
+
+def _rename_collector_everywhere(old_name: str, new_name: str):
+    """A renamed collector keeps their borrowers and their own payment history, in every book."""
+    for d, names, _ in _collector_loans_everywhere(old_name):
+        d.reference.update({"assigned_collectors": sorted({new_name if n == old_name else n for n in names}, key=str.lower)})
+    for book in [b["id"] for b in list_books()]:
+        tok = set_current_business(book)
+        try:
+            for p in get_db_client().collection("loan_payments").where("collector_name", "==", old_name).get():
+                p.reference.update({"collector_name": new_name})
+        finally:
+            reset_current_business(tok)
+
+
 @app.post("/api/staff/")
-async def create_staff(body: StaffCreate, user=Depends(require_admin)):
+def create_staff(body: StaffCreate, user=Depends(require_admin)):
     phone = body.phone or ""
     role = {"admin": identity.ADMIN, "collector": identity.COLLECTOR}.get(body.role)
     record = {"id": str(uuid4()), "name": body.name.strip(), "role": body.role, "phone": phone,
@@ -1136,6 +1300,8 @@ async def create_staff(body: StaffCreate, user=Depends(require_admin)):
     existing = identity.get_membership(identity.membership_id(get_current_org(), phone))
     if existing and existing.get("status") == "active":
         raise HTTPException(status_code=400, detail="A staff member with this phone number already exists")
+    if _name_taken(record["name"]):
+        raise HTTPException(status_code=400, detail="Someone in your team already has this name. Add an initial or surname to tell them apart.")
     member = identity.add_membership(get_current_org(), phone, record["name"], role, created_by=user["name"])
     get_db_client().collection("staff").document(member["id"]).set({**record, "id": member["id"]})
     _write_audit(user["name"], "STAFF_ADDED", f"Added {body.role} {record['name']}")
@@ -1143,7 +1309,7 @@ async def create_staff(body: StaffCreate, user=Depends(require_admin)):
 
 
 @app.patch("/api/staff/{staff_id}")
-async def update_staff(staff_id: str, body: StaffUpdate, user=Depends(require_admin)):
+def update_staff(staff_id: str, body: StaffUpdate, user=Depends(require_admin)):
     """Edit a staff member. Renaming a collector moves their borrower assignments to the new name."""
     with db_lock:
         member = _member_in_org(staff_id)
@@ -1161,8 +1327,8 @@ async def update_staff(staff_id: str, body: StaffUpdate, user=Depends(require_ad
             _assert_can_manage(user, member["role"])
         old_name, new_name = member["name"], updates.get("name", member["name"])
         renamed = member["role"] == identity.COLLECTOR and new_name != old_name
-        if renamed and any(p["name"].strip().lower() == new_name.lower() for p in _all_collectors() if p["name"] != old_name):
-            raise HTTPException(status_code=400, detail="Another collector already has this name")
+        if new_name.strip().lower() != old_name.strip().lower() and _name_taken(new_name, except_membership=member["id"]):
+            raise HTTPException(status_code=400, detail="Someone in your team already has this name")
         new_phone = updates.get("phone")
         if new_phone and identity.phone_key(new_phone) != identity.phone_key(member["phone"]):
             clash = identity.get_membership(identity.membership_id(get_current_org(), new_phone))
@@ -1172,9 +1338,12 @@ async def update_staff(staff_id: str, body: StaffUpdate, user=Depends(require_ad
                 raise HTTPException(status_code=400, detail="Change your own phone number by asking the owner to add the new number")
             moved = identity.add_membership(get_current_org(), new_phone, new_name, member["role"], created_by=user["name"])
             identity.update_membership(member["id"], status="inactive", removed_at=_now(), removed_by=user["name"])
+            identity.revoke_sessions(member["id"])          # the old number's devices are signed out
             member = moved
         else:
             identity.update_membership(member["id"], name=new_name)
+            if renamed:
+                identity.revoke_sessions(member["id"])      # their session carries the old name: sign in again
             member = {**member, "name": new_name}
         identity.clear_cache()
         profile = {"id": member["id"], "role": "admin" if member["role"] != identity.COLLECTOR else "collector", "is_active": True,
@@ -1182,16 +1351,13 @@ async def update_staff(staff_id: str, body: StaffUpdate, user=Depends(require_ad
                    "target": updates.get("target", 0), "updated_at": _now(), "updated_by": user["name"]}
         get_db_client().collection("staff").document(member["id"]).set(profile, merge=True)
         if renamed:
-            for loan_doc in get_db_client().collection("loans").get():
-                names = loan_doc.to_dict().get("assigned_collectors") or []
-                if old_name in names:
-                    loan_doc.reference.update({"assigned_collectors": sorted({new_name if n == old_name else n for n in names}, key=str.lower)})
+            _rename_collector_everywhere(old_name, new_name)
     _write_audit(user["name"], "STAFF_UPDATED", f"Updated {member['role'].lower()} {old_name}" + (f" (now {new_name})" if renamed else ""))
     return _staff_row({**member, "name": new_name}, profile)
 
 
 @app.delete("/api/staff/{staff_id}")
-async def delete_staff(staff_id: str, user=Depends(require_admin)):
+def delete_staff(staff_id: str, user=Depends(require_admin)):
     """Remove someone's access. A collector who is the only one on a borrower can't be removed until that borrower is reassigned."""
     with db_lock:
         member = _member_in_org(staff_id)
@@ -1207,16 +1373,8 @@ async def delete_staff(staff_id: str, user=Depends(require_admin)):
         if member["role"] == identity.OWNER:
             raise HTTPException(status_code=400, detail="The owner can't be removed. Transfer ownership first.")
         _assert_can_manage(user, member["role"])
-        name_key = member["name"].strip().lower()
         if member["role"] == identity.COLLECTOR:
-            affected = [(d, d.to_dict().get("assigned_collectors") or []) for d in get_db_client().collection("loans").get()]
-            affected = [(d, names) for d, names in affected if any((n or "").strip().lower() == name_key for n in names)]
-            stuck = [d.to_dict().get("customer_name", d.id) for d, names in affected if len(names) == 1]
-            if stuck:
-                shown = ", ".join(stuck[:3]) + (f" and {len(stuck) - 3} more" if len(stuck) > 3 else "")
-                raise HTTPException(status_code=400, detail=f"Reassign these borrowers to another collector first: {shown}")
-            for loan_doc, names in affected:
-                loan_doc.reference.update({"assigned_collectors": [n for n in names if (n or "").strip().lower() != name_key]})
+            _release_collector(member["name"], member["id"])
         identity.update_membership(member["id"], status="inactive", removed_at=_now(), removed_by=user["name"])
         identity.revoke_sessions(member["id"])
         identity.clear_cache()
@@ -1228,7 +1386,7 @@ async def delete_staff(staff_id: str, user=Depends(require_admin)):
 
 
 @app.post("/api/staff/{staff_id}/make-owner")
-async def transfer_ownership(staff_id: str, confirm_exemption_loss: bool = False, user=Depends(require_owner)):
+def transfer_ownership(staff_id: str, confirm_exemption_loss: bool = False, user=Depends(require_owner)):
     """Owner hands ownership to another ADMIN of the organisation (the previous owner becomes an admin).
     A lifetime-free organisation can only go to a non-exempt number if the owner confirms that its free access ends."""
     target = _member_in_org(staff_id)
@@ -1252,17 +1410,56 @@ def _list_collection(name: str, sort_field: str) -> List[Dict[str, Any]]:
     return sorted(rows, key=lambda r: (r.get(sort_field) or "", r.get("created_at") or ""), reverse=True)
 
 
+def _create_entry(collection: str, body, user, idempotency_key: Optional[str], audit_action: str, audit_detail: str):
+    """Add an expense / capital entry. A retried request (same Idempotency-Key) returns the first entry instead
+    of saving it twice: the id is derived from the key and inserted only if absent."""
+    record_id = str(uuid5(NAMESPACE_URL, f"{get_current_org()}/{get_current_business()}/{collection}/{idempotency_key}")) \
+        if idempotency_key else str(uuid4())
+    record = {"id": record_id, **body.model_dump(), "created_at": _now(), "created_by": user["name"]}
+    ref = get_db_client().collection(collection).document(record_id)
+    with atomic():
+        if not ref.create(record):
+            return ref.get().to_dict()          # already saved by the first attempt
+        _write_audit(user["name"], audit_action, audit_detail)
+    return record
+
+
+def _entry_or_404(collection: str, entry_id: str):
+    ref = get_db_client().collection(collection).document(entry_id)
+    snap = ref.get()
+    if not snap.exists:
+        raise HTTPException(status_code=404, detail="Entry not found")
+    return ref, snap.to_dict()
+
+
 @app.get("/api/expenses/")
 def list_expenses(user=Depends(require_admin)):
     return _list_collection("expenses", "date")
 
 
 @app.post("/api/expenses/")
-async def create_expense(body: ExpenseCreate, user=Depends(require_admin)):
-    record = {"id": str(uuid4()), **body.model_dump(), "created_at": _now(), "created_by": user["name"]}
-    get_db_client().collection("expenses").document(record["id"]).set(record)
-    _write_audit(user["name"], "EXPENSE_ADDED", f"₹{body.amount} {body.category}")
-    return record
+def create_expense(body: ExpenseCreate, user=Depends(require_admin), idempotency_key: Optional[str] = Header(default=None)):
+    return _create_entry("expenses", body, user, idempotency_key, "EXPENSE_ADDED", f"₹{body.amount} {body.category}")
+
+
+@app.put("/api/expenses/{expense_id}")
+def update_expense(expense_id: str, body: ExpenseCreate, user=Depends(require_admin)):
+    ref, old = _entry_or_404("expenses", expense_id)
+    changes = {**body.model_dump(), "updated_at": _now(), "updated_by": user["name"]}
+    with atomic():
+        ref.update(changes)
+        _write_audit(user["name"], "EXPENSE_EDITED",
+                     f"{old.get('category')} ₹{old.get('amount')} on {old.get('date')} → {body.category} ₹{body.amount} on {body.date}")
+    return {**old, **changes}
+
+
+@app.delete("/api/expenses/{expense_id}")
+def delete_expense(expense_id: str, user=Depends(require_admin)):
+    ref, old = _entry_or_404("expenses", expense_id)
+    with atomic():
+        ref.delete()
+        _write_audit(user["name"], "EXPENSE_DELETED", f"{old.get('category')} ₹{old.get('amount')} on {old.get('date')} ({old.get('description') or 'no note'})")
+    return {"status": "success"}
 
 
 @app.get("/api/capital/")
@@ -1271,11 +1468,27 @@ def list_capital(user=Depends(require_admin)):
 
 
 @app.post("/api/capital/")
-async def create_capital(body: CapitalCreate, user=Depends(require_admin)):
-    record = {"id": str(uuid4()), **body.model_dump(), "created_at": _now(), "created_by": user["name"]}
-    get_db_client().collection("capital").document(record["id"]).set(record)
-    _write_audit(user["name"], "CAPITAL_ADDED", f"₹{body.amount}")
-    return record
+def create_capital(body: CapitalCreate, user=Depends(require_admin), idempotency_key: Optional[str] = Header(default=None)):
+    return _create_entry("capital", body, user, idempotency_key, "CAPITAL_ADDED", f"₹{body.amount}")
+
+
+@app.put("/api/capital/{entry_id}")
+def update_capital(entry_id: str, body: CapitalCreate, user=Depends(require_admin)):
+    ref, old = _entry_or_404("capital", entry_id)
+    changes = {**body.model_dump(), "updated_at": _now(), "updated_by": user["name"]}
+    with atomic():
+        ref.update(changes)
+        _write_audit(user["name"], "CAPITAL_EDITED", f"₹{old.get('amount')} on {old.get('date')} → ₹{body.amount} on {body.date}")
+    return {**old, **changes}
+
+
+@app.delete("/api/capital/{entry_id}")
+def delete_capital(entry_id: str, user=Depends(require_admin)):
+    ref, old = _entry_or_404("capital", entry_id)
+    with atomic():
+        ref.delete()
+        _write_audit(user["name"], "CAPITAL_DELETED", f"₹{old.get('amount')} on {old.get('date')} ({old.get('note') or 'no note'})")
+    return {"status": "success"}
 
 
 # ==============================
@@ -1386,7 +1599,7 @@ def _get_loan_or_404(loan_id: str):
 
 
 @app.post("/api/loans/", response_model=LoanCreateResponse)
-async def create_loan(
+def create_loan(
     loan: LoanCreate,
     background_tasks: BackgroundTasks,
     user=Depends(require_admin),
@@ -1447,6 +1660,7 @@ async def create_loan(
                 "account_number": account_number,
                 "preferred_language": loan.preferred_language,
                 "assigned_collectors": assigned_collectors,
+                "assigned_collector_ids": _collector_ids(assigned_collectors),
                 "loan_amount": loan.loan_amount,
                 "monthly_interest_amount": loan.monthly_interest_amount,
                 "field_visit_charge": loan.field_visit_charge,
@@ -1470,22 +1684,13 @@ async def create_loan(
             }
 
             record, media = split_media(record)
-            if media.get("photo_url") or media.get("signature_url"):
-                db.collection("loan_media").document(loan_id).set({k: v for k, v in media.items() if v})
-            db.collection("loans").document(loan_id).set(record)
-
-            _write_audit(user["name"], "LOAN_CREATED", f"Loan ₹{loan.loan_amount} created for {loan.customer_name}, freq={loan.repayment_frequency}, total_due=₹{due_amount}, account={account_number}")
-
+            # Everything that can fail is worked out before the first write ...
             reminders = build_whatsapp_reminder_schedule(
                 transaction_id=loan_id,
                 customer_id=loan.customer_id,
                 due_date=loan.closing_date,
                 created_at=create_time,
             )
-            append_reminders_db(reminders)
-            if reminders:
-                background_tasks.add_task(queue_whatsapp_reminders, reminders)
-
             # Post-disbursement SMS to the borrower, in their preferred Indian language
             sms_message = build_disbursement_sms(
                 language=loan.preferred_language,
@@ -1495,24 +1700,38 @@ async def create_loan(
                 cash_disbursed=cash_disbursed,
                 installment=loan.repayment_amount or 0.0,
                 due_date=loan.closing_date,
+                frequency=loan.repayment_frequency,
+                total_due=due_amount,
             )
+            # ... and the writes are saved together, so a failure never leaves half a borrower behind
+            # (and a retry with the same key cannot create a second one).
             sms_url = _build_sms_url(loan.customer_phone, sms_message) if loan.customer_phone else None
             # Copy to the admin who created the loan, queued at the same time as the borrower's SMS
             admin_phone = (user or {}).get("phone") or ""
             admin_message = f"[Admin copy - {loan.customer_name}] {sms_message}"
             admin_sms_url = _build_sms_url(admin_phone, admin_message) if admin_phone else None
-            recipients = [(loan.customer_phone, sms_message), (admin_phone, admin_message)]
-            background_tasks.add_task(
-                queue_disbursement_sms_batch, [(p, m) for p, m in recipients if p]
-            )
-
             response = LoanCreateResponse(
                 status="success",
                 data=_loan_out(dict(record), loan_id, reminders),
                 sms=SMSLinks(send_sms_url=sms_url, admin_sms_url=admin_sms_url, message_preview=sms_message, language=loan.preferred_language),
             ).model_dump()
-            if idempotency_key:
-                save_idempotent_response("loan", idempotency_key, response)
+            with atomic():
+                if media.get("photo_url") or media.get("signature_url"):
+                    db.collection("loan_media").document(loan_id).set({k: v for k, v in media.items() if v})
+                db.collection("loans").document(loan_id).set(record)
+                _write_audit(user["name"], "LOAN_CREATED", f"Loan ₹{loan.loan_amount} created for {loan.customer_name}, freq={loan.repayment_frequency}, total_due=₹{due_amount}, account={account_number}")
+                append_reminders_db(reminders)
+                if idempotency_key:
+                    save_idempotent_response("loan", idempotency_key, response)
+            for phone in (loan.customer_phone, loan.alternate_phone):   # the borrower's login will find this organisation
+                if phone:
+                    identity.note_borrower_phone(get_current_org(), phone)
+            if reminders:
+                background_tasks.add_task(queue_whatsapp_reminders, reminders)
+            recipients = [(loan.customer_phone, sms_message), (admin_phone, admin_message)]
+            background_tasks.add_task(
+                queue_disbursement_sms_batch, [(p, m) for p, m in recipients if p]
+            )
             return response
         except HTTPException:
             raise
@@ -1521,7 +1740,7 @@ async def create_loan(
 
 
 @app.post("/api/loans/merge")
-async def merge_loans(body: LoanMergeRequest, user=Depends(require_admin)):
+def merge_loans(body: LoanMergeRequest, user=Depends(require_admin)):
     if body.primary_loan_id == body.secondary_loan_id:
         raise HTTPException(status_code=400, detail="Choose two different borrowers to merge")
     db = get_db_client()
@@ -1540,37 +1759,55 @@ async def merge_loans(body: LoanMergeRequest, user=Depends(require_admin)):
             raise HTTPException(status_code=400, detail="Archived borrowers cannot be merged")
 
         for field in ("loan_amount", "monthly_interest_amount", "field_visit_charge", "document_fee",
-                      "processing_fee", "due_amount", "collected_amount", "pending_amount"):
-            p_data[field] = (p_data.get(field, 0.0) or 0.0) + (s_data.get(field, 0.0) or 0.0)
+                      "processing_fee", "due_amount", "collected_amount", "pending_amount", "penalty_collected"):
+            p_data[field] = _money((p_data.get(field, 0.0) or 0.0) + (s_data.get(field, 0.0) or 0.0))
+        for field in ("total_days_paid", "total_days_not_paid"):
+            p_data[field] = int(p_data.get(field, 0) or 0) + int(s_data.get(field, 0) or 0)
+        # Whoever collected from either borrower keeps access (primary's collectors first, at most 3)
+        collectors: List[str] = []
+        for name in list(p_data.get("assigned_collectors") or []) + list(s_data.get("assigned_collectors") or []):
+            if name and name not in collectors:
+                collectors.append(name)
+        p_data["assigned_collectors"] = collectors[:MAX_COLLECTORS_PER_BORROWER]
+        p_data["assigned_collector_ids"] = _collector_ids(p_data["assigned_collectors"])
+        # The merged loan runs from the earlier start to the later due date
+        starts = [d for d in (p_data.get("start_date"), s_data.get("start_date")) if d]
+        closes = [d for d in (p_data.get("closing_date"), s_data.get("closing_date")) if d]
+        if starts:
+            p_data["start_date"] = min(starts)
+        if closes:
+            p_data["closing_date"] = max(closes)
+        # Money still owed on either side keeps the merged loan open (a closed + active merge is active)
+        p_data["status"] = _status_for(p_data["pending_amount"])
         p_data["updated_at"] = _now()
         p_data["updated_by"] = user["name"]
-        primary_ref.set(p_data)
 
-        # Reassign payments — history is kept and remembers where it came from
-        for doc in db.collection("loan_payments").where("loan_id", "==", body.secondary_loan_id).get():
-            doc.reference.update({"loan_id": body.primary_loan_id, "merged_from_loan_id": body.secondary_loan_id})
-
-        # Archive (not erase) the secondary record
-        secondary_ref.update({
-            "status": "merged",
-            "previous_status": s_data.get("status", "active"),
-            "merged_into": body.primary_loan_id,
-            "is_deleted": True,
-            "deleted_at": _now(),
-            "deleted_by": user["name"],
-        })
-
-    _write_audit(user["name"], "LOAN_MERGED", f"Merged loan {body.secondary_loan_id} into {body.primary_loan_id}")
-    return {"status": "success", "message": "Loans merged successfully"}
+        moved = db.collection("loan_payments").where("loan_id", "==", body.secondary_loan_id).get()
+        with atomic():
+            primary_ref.set(p_data)
+            # Reassign payments — history is kept and remembers where it came from
+            for doc in moved:
+                doc.reference.update({"loan_id": body.primary_loan_id, "merged_from_loan_id": body.secondary_loan_id})
+            # Archive (not erase) the secondary record
+            secondary_ref.update({
+                "status": "merged",
+                "previous_status": s_data.get("status", "active"),
+                "merged_into": body.primary_loan_id,
+                "is_deleted": True,
+                "deleted_at": _now(),
+                "deleted_by": user["name"],
+            })
+            _write_audit(user["name"], "LOAN_MERGED", f"Merged loan {body.secondary_loan_id} into {body.primary_loan_id}")
+    return {"status": "success", "message": "Loans merged successfully", "data": _loan_out(dict(p_data), body.primary_loan_id)}
 
 
 @app.post("/api/loans/{loan_id}/close")
-async def close_loan(loan_id: str, user=Depends(require_admin)):
+def close_loan(loan_id: str, user=Depends(require_admin)):
     """Mark a fully paid loan as closed without deleting its history."""
     loan_ref, loan = _get_loan_or_404(loan_id)
     if _is_archived(loan):
         raise HTTPException(status_code=400, detail="Loan is archived")
-    if float(loan.get("pending_amount", 0) or 0) > 0:
+    if _money(loan.get("pending_amount")) > 0:      # paise rounding left over is not money owed
         raise HTTPException(status_code=400, detail="Loan still has a pending amount")
 
     changes = {"status": "closed", "pending_amount": 0, "updated_at": _now(), "updated_by": user["name"]}
@@ -1580,7 +1817,7 @@ async def close_loan(loan_id: str, user=Depends(require_admin)):
 
 
 @app.patch("/api/loans/{loan_id}", response_model=LoanRecord)
-async def update_loan(loan_id: str, updates: LoanUpdate, user=Depends(require_admin)):
+def update_loan(loan_id: str, updates: LoanUpdate, user=Depends(require_admin)):
     """Edit a borrower's profile details (name, phone, address, guarantor, etc.). Financial fields are not editable."""
     with db_lock:
         loan_ref, loan = _get_loan_or_404(loan_id)
@@ -1594,6 +1831,7 @@ async def update_loan(loan_id: str, updates: LoanUpdate, user=Depends(require_ad
             raise HTTPException(status_code=400, detail="Primary mobile cannot be empty")
         if "assigned_collectors" in update_data:
             update_data["assigned_collectors"] = _clean_collectors(update_data["assigned_collectors"], required=True)
+            update_data["assigned_collector_ids"] = _collector_ids(update_data["assigned_collectors"])
         update_data = {k: v for k, v in update_data.items() if v is not None}
 
         flags = {"photo_url": "has_photo", "signature_url": "has_signature"}
@@ -1613,6 +1851,9 @@ async def update_loan(loan_id: str, updates: LoanUpdate, user=Depends(require_ad
         if media:
             get_db_client().collection("loan_media").document(loan_id).set(media, merge=True)
         loan_ref.update(update_data)
+        for key in ("customer_phone", "alternate_phone"):
+            if update_data.get(key):
+                identity.note_borrower_phone(get_current_org(), update_data[key])
 
     _write_audit(
         user["name"],
@@ -1623,7 +1864,7 @@ async def update_loan(loan_id: str, updates: LoanUpdate, user=Depends(require_ad
 
 
 @app.delete("/api/loans/{loan_id}")
-async def delete_loan(loan_id: str, user=Depends(require_admin)):
+def delete_loan(loan_id: str, user=Depends(require_admin)):
     """Archive a borrower (soft delete). Loans, payments, receipts and audit history are preserved."""
     with db_lock:
         loan_ref, loan = _get_loan_or_404(loan_id)
@@ -1649,7 +1890,7 @@ async def delete_loan(loan_id: str, user=Depends(require_admin)):
 
 
 @app.get("/api/loans/deleted", response_model=List[LoanRecord])
-async def get_deleted_loans(user=Depends(require_admin)):
+def get_deleted_loans(user=Depends(require_admin)):
     """List loans currently in the recycle bin."""
     loans = []
     for doc in get_db_client().collection("loans").get():
@@ -1661,7 +1902,7 @@ async def get_deleted_loans(user=Depends(require_admin)):
 
 
 @app.post("/api/loans/{loan_id}/restore", response_model=LoanRecord)
-async def restore_loan(loan_id: str, user=Depends(require_admin)):
+def restore_loan(loan_id: str, user=Depends(require_admin)):
     """Restore a loan out of the recycle bin back to its previous status."""
     with db_lock:
         loan_ref, loan = _get_loan_or_404(loan_id)
@@ -1679,12 +1920,15 @@ async def restore_loan(loan_id: str, user=Depends(require_admin)):
         })
         updated = loan_ref.get().to_dict()
 
+    for key in ("customer_phone", "alternate_phone"):
+        if updated.get(key):
+            identity.note_borrower_phone(get_current_org(), updated[key])
     _write_audit(user["name"], "LOAN_RESTORED", f"Restored loan {loan_id} for {loan.get('customer_name', 'unknown borrower')}")
     return _loan_out(updated, loan_id)
 
 
 @app.delete("/api/loans/{loan_id}/permanent")
-async def permanently_delete_loan(loan_id: str, user=Depends(require_admin)):
+def permanently_delete_loan(loan_id: str, user=Depends(require_admin)):
     """Erase a recycle-bin record that has no financial history (e.g. created by mistake).
     Records with payments are kept forever so money history can never be destroyed."""
     db = get_db_client()
@@ -1699,9 +1943,12 @@ async def permanently_delete_loan(loan_id: str, user=Depends(require_admin)):
                 detail="This borrower has payment history, so it cannot be erased. It stays safely archived in the Recycle Bin.",
             )
 
-        for r in db.collection("reminders").where("transaction_id", "==", loan_id).get():
-            r.reference.delete()
-        loan_ref.delete()
+        reminders = db.collection("reminders").where("transaction_id", "==", loan_id).get()
+        with atomic():
+            for r in reminders:
+                r.reference.delete()
+            db.collection("loan_media").document(loan_id).delete()   # the borrower's photo and signature too
+            loan_ref.delete()
 
     _write_audit(user["name"], "LOAN_PERMANENTLY_DELETED", f"Permanently deleted loan {loan_id} (no payments) for {loan.get('customer_name', 'unknown borrower')}")
     return {"status": "success", "message": "Loan permanently deleted"}
@@ -1721,7 +1968,8 @@ def get_loans(background_tasks: BackgroundTasks, user=Depends(require_role("admi
         if gen == _loans_cache_gen:  # nothing was written while we were reading
             _loans_cache[business] = (time.monotonic(), loans)
     if user["role"] == "collector":  # collectors only see the borrowers assigned to them
-        loans = [l for l in loans if _is_assigned(l.model_dump(), user)]
+        loans = [l for l in loans if _is_assigned({"assigned_collectors": l.assigned_collectors,
+                                                    "assigned_collector_ids": l.assigned_collector_ids}, user)]
     return loans
 
 
@@ -1779,14 +2027,31 @@ def get_admin_app_data(background_tasks: BackgroundTasks, user=Depends(require_a
     }
 
 
+def _inr(value: Any) -> str:
+    amount = _money(value)
+    return f"₹{amount:,.0f}" if amount == int(amount) else f"₹{amount:,.2f}"
+
+
+def _ist_label(timestamp: Any) -> str:
+    """'24 Dec 2026, 01:30 PM' in India time, for receipts and WhatsApp messages."""
+    try:
+        moment = datetime.fromisoformat(str(timestamp).replace("Z", "+00:00"))
+    except ValueError:
+        moment = ist_now()
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=IST)          # zone-less values were entered as local times
+    return moment.astimezone(IST).strftime("%d %b %Y, %I:%M %p")
+
+
 @app.post("/api/loans/{loan_id}/payments", response_model=PaymentResponse)
-async def record_payment(
+def record_payment(
     loan_id: str,
     payment: LoanPaymentCreate,
     user=Depends(require_role("admin", "collector")),
     idempotency_key: Optional[str] = Header(default=None),
 ):
     db = get_db_client()
+    admins = [a for a in _all_admins() if a.get("phone")]       # identity lookup, done before any write
 
     with db_lock:
         # A repeated tap / network retry with the same key returns the original result
@@ -1800,6 +2065,15 @@ async def record_payment(
             raise HTTPException(status_code=400, detail="This borrower has been deleted. Payments cannot be recorded.")
         _assert_collector_assigned(user, loan)
 
+        amount, penalty = _money(payment.amount), _money(payment.penalty_amount)
+        due, collected = _money(loan.get("due_amount")), _money(loan.get("collected_amount"))
+        pending_before = _money(due - collected)
+        if pending_before <= 0:
+            raise HTTPException(status_code=400, detail="This loan is already fully paid. Nothing more can be collected.")
+        if amount > pending_before:
+            raise HTTPException(status_code=400, detail=(
+                f"{_inr(amount)} is more than the {_inr(pending_before)} still owed. Please check the amount."))
+
         payment_date = payment.payment_date or _now()
         # Collectors always record under their own identity
         collector_name = user["name"] if user["role"] == "collector" else (payment.collector_name or user["name"])
@@ -1809,55 +2083,51 @@ async def record_payment(
         payment_record = {
             "id": payment_id,
             "loan_id": loan_id,
-            "amount": payment.amount,
+            "amount": amount,
+            "penalty_amount": penalty,
             "payment_method": payment.payment_method,
             "payment_date": payment_date,
             "collector_name": collector_name,
             "collector_phone": collector_phone,
+            # the recording person's account; edit/delete rights follow it (not the display name)
+            "collector_membership_id": user["membership_id"] if (user["role"] == "collector" or collector_name == user["name"]) else None,
             "notes": payment.notes,
             "created_at": _now(),
             "created_by": user["name"],
         }
-        db.collection("loan_payments").document(payment_id).set(payment_record)
 
-        # Update loan totals
-        is_paid_day = payment.amount > 0
-        new_collected = (loan.get("collected_amount", 0) or 0) + payment.amount
-        new_pending = (loan.get("due_amount", 0) or 0) - new_collected
-        new_days_paid = (loan.get("total_days_paid", 0) or 0) + (1 if is_paid_day else 0)
-        new_days_not_paid = (loan.get("total_days_not_paid", 0) or 0) + (0 if is_paid_day else 1)
+        # New loan totals. A late fee is income on top of the loan: it never reduces what is still owed.
+        is_paid_day = amount > 0
+        new_collected = _money(collected + amount)
+        new_pending = _money(due - new_collected)
+        new_days_paid = int(loan.get("total_days_paid", 0) or 0) + (1 if is_paid_day else 0)
+        new_days_not_paid = int(loan.get("total_days_not_paid", 0) or 0) + (0 if is_paid_day else 1)
         new_not_paid_amount = new_days_not_paid * (loan.get("repayment_amount", 0) or 0)
-        new_status = "closed" if new_pending <= 0 else loan.get("status", "active")
-
-        loan_ref.update({
+        loan_changes = {
             "collected_amount": new_collected,
             "pending_amount": new_pending,
+            "penalty_collected": _money(_money(loan.get("penalty_collected")) + penalty),
             "total_days_paid": new_days_paid,
             "total_days_not_paid": new_days_not_paid,
-            "status": new_status,
+            "status": _status_for(new_pending),
             "updated_at": _now(),
             "updated_by": user["name"],
-        })
-
-        updated_loan = loan_ref.get().to_dict()
+        }
+        updated_loan = {**loan, **loan_changes}
+        updated_loan.setdefault("id", loan_id)
         updated_loan.setdefault("repayment_frequency", "monthly")
         updated_loan.setdefault("repayment_amount", 0.0)
 
-        _write_audit(
-            user["name"],
-            "PAYMENT_RECORDED",
-            f"₹{payment.amount} collected from {loan['customer_name']} by {collector_name}",
-        )
-
-        # Build WhatsApp deep-link messages
-        date_str = datetime.utcnow().strftime("%d %b %Y, %I:%M %p")
+        # WhatsApp deep-link messages (times in India time, for the day the payment was made)
+        date_str = _ist_label(payment_date)
         collector_tag = collector_name or "Collector"
-
+        fee_line = f"⏰ Late fee: ₹{penalty:,.0f}\n" if penalty > 0 else ""
         if is_paid_day:
             admin_msg = (
                 f"✅ *Payment Received*\n"
                 f"👤 Borrower: {loan['customer_name']}\n"
-                f"💰 Amount: ₹{payment.amount:,.0f}\n"
+                f"💰 Amount: ₹{amount:,.0f}\n"
+                f"{fee_line}"
                 f"💳 Method: {payment.payment_method}\n"
                 f"👷 Collected by: {collector_tag}\n"
                 f"🗒 Notes: {payment.notes or 'None'}\n"
@@ -1871,7 +2141,8 @@ async def record_payment(
             borrower_msg = (
                 f"✅ *Payment Confirmation*\n"
                 f"Hello {loan['customer_name']},\n"
-                f"Your payment of ₹{payment.amount:,.0f} ({payment.payment_method}) has been received.\n"
+                f"Your payment of ₹{amount:,.0f} ({payment.payment_method}) has been received.\n"
+                f"{fee_line}"
                 f"📅 Date: {date_str}\n"
                 f"📊 Total Paid Days: {new_days_paid}\n"
                 f"❌ Not Paid Days: {new_days_not_paid}\n"
@@ -1884,6 +2155,7 @@ async def record_payment(
             admin_msg = (
                 f"⚠️ *Not Paid Today*\n"
                 f"👤 Borrower: {loan['customer_name']}\n"
+                f"{fee_line}"
                 f"👷 Visited by: {collector_tag}\n"
                 f"🗒 Notes: {payment.notes or 'None'}\n"
                 f"📅 Date: {date_str}\n"
@@ -1897,6 +2169,7 @@ async def record_payment(
                 f"⚠️ *Payment Reminder*\n"
                 f"Hello {loan['customer_name']},\n"
                 f"We noted no payment was collected from you today.\n"
+                f"{fee_line}"
                 f"📅 Date: {date_str}\n"
                 f"📊 Total Paid Days: {new_days_paid}\n"
                 f"❌ Not Paid Days: {new_days_not_paid}\n"
@@ -1908,11 +2181,8 @@ async def record_payment(
 
         borrower_phone = loan.get("customer_phone") or ""
         borrower_url = _build_whatsapp_url(borrower_phone, borrower_msg) if borrower_phone else None
-
-        admin_urls = [
-            {"name": a["name"], "phone": a["phone"], "url": _build_whatsapp_url(a["phone"], admin_msg)}
-            for a in _all_admins() if a.get("phone")
-        ]
+        admin_urls = [{"name": a["name"], "phone": a["phone"], "url": _build_whatsapp_url(a["phone"], admin_msg)}
+                      for a in admins]
 
         response = PaymentResponse(
             status="success",
@@ -1924,13 +2194,22 @@ async def record_payment(
             ),
             payment=LoanPaymentRecord(**payment_record),
         ).model_dump()
-        if idempotency_key:
-            save_idempotent_response(f"payment:{loan_id}", idempotency_key, response)
+
+        # The payment row, the loan totals it changes, the audit entry and the retry record are saved
+        # together: a failure part-way saves none of them, so a retry can never count the payment twice.
+        with atomic():
+            db.collection("loan_payments").document(payment_id).set(payment_record)
+            loan_ref.update(loan_changes)
+            fee_note = f" + late fee ₹{penalty:,.0f}" if penalty > 0 else ""
+            _write_audit(user["name"], "PAYMENT_RECORDED",
+                         f"₹{amount} collected from {loan['customer_name']} by {collector_name}{fee_note}")
+            if idempotency_key:
+                save_idempotent_response(f"payment:{loan_id}", idempotency_key, response)
         return response
 
 
 @app.get("/api/loans/{loan_id}/payments", response_model=List[LoanPaymentRecord])
-async def get_loan_payment_history(loan_id: str, user=Depends(require_role("admin", "collector", "borrower"))):
+def get_loan_payment_history(loan_id: str, user=Depends(require_role("admin", "collector", "borrower"))):
     """Return full payment history for a loan."""
     _assert_borrower_owns_loan(user, loan_id)
     if user["role"] == "collector":
@@ -1939,14 +2218,35 @@ async def get_loan_payment_history(loan_id: str, user=Depends(require_role("admi
 
 
 @app.get("/api/loans/by-customer", response_model=List[LoanRecord])
-async def get_loans_by_customer(name: Optional[str] = None, phone: Optional[str] = None,
+def get_loans_by_customer(name: Optional[str] = None, phone: Optional[str] = None,
                                 user=Depends(require_role("admin", "borrower"))):
     """Admins look up one borrower's loans by phone (unique) or customer name; borrowers always get their own loans
     (matched by the phone on their session, never by anything they send). Reads are scoped to the session's organisation."""
-    reminders = _reminders_by_loan()
     if user["role"] == "borrower":
-        loans = _borrower_loans_for_phone(user["phone"])
-    elif phone and phone.strip():
+        # A borrower's loans may sit in any book (Finance, Fund, ...): look in all of them. Each loan says
+        # which book it is in, so the app can ask that book for its payments.
+        out = []
+        for book in (b["id"] for b in list_books()):
+            tok = set_current_business(book)
+            try:
+                reminders = _reminders_by_loan()
+                for l in _borrower_loans_for_phone(user["phone"]):
+                    via_alternate = l.pop("_via_alternate", False)
+                    record = _loan_out(l, l["id"], reminders.get(l["id"])).model_dump()
+                    if via_alternate:
+                        # Signed in with the loan's ALTERNATE number (a relative, neighbour or employer): they
+                        # may follow the loan, but never see the borrower's ID documents or guarantor.
+                        record.update({k: "" for k in _KYC_FIELDS})
+                        record.update(has_photo=False, has_signature=False, photo_thumb="")
+                    out.append({**record, "book": book})
+            finally:
+                reset_current_business(tok)
+        if not out:
+            raise HTTPException(status_code=404, detail="No loans found")
+        return out
+
+    reminders = _reminders_by_loan()
+    if phone and phone.strip():
         loans = _borrower_loans_for_phone(phone)
     else:
         target = (name or "").strip()
@@ -1959,11 +2259,13 @@ async def get_loans_by_customer(name: Optional[str] = None, phone: Optional[str]
 
     if not loans:
         raise HTTPException(status_code=404, detail="No loans found")
+    for l in loans:
+        l.pop("_via_alternate", None)
     return [_loan_out(l, l["id"], reminders.get(l["id"])) for l in loans]
 
 
 @app.get("/api/loans/stats")
-async def get_loans_overview(user=Depends(require_role("admin", "collector"))):
+def get_loans_overview(user=Depends(require_role("admin", "collector"))):
     """Portfolio-wide aggregate stats for the dashboard."""
     active_loans = 0
     total_outstanding = 0.0
@@ -1975,8 +2277,8 @@ async def get_loans_overview(user=Depends(require_role("admin", "collector"))):
     for doc in get_db_client().collection("loans").get():
         l = doc.to_dict()
         status = l.get("status", "active")
-        if status == "merged":
-            continue  # its amounts were folded into the primary loan
+        if _is_archived(l):
+            continue  # merged amounts were folded into the primary loan; deleted ones are in the recycle bin
         if user["role"] == "collector" and not _is_assigned(l, user):
             continue
         collected = l.get("collected_amount", 0) or 0
@@ -2004,7 +2306,7 @@ async def get_loans_overview(user=Depends(require_role("admin", "collector"))):
 
 
 @app.get("/api/loans/{loan_id}/stats", response_model=LoanStatsResponse)
-async def get_loan_stats(loan_id: str, user=Depends(require_role("admin", "collector", "borrower"))):
+def get_loan_stats(loan_id: str, user=Depends(require_role("admin", "collector", "borrower"))):
     _assert_borrower_owns_loan(user, loan_id)
     _, loan = _get_loan_or_404(loan_id)
     _assert_collector_assigned(user, loan)
@@ -2020,66 +2322,85 @@ async def get_loan_stats(loan_id: str, user=Depends(require_role("admin", "colle
 def get_collector_history(collector_name: Optional[str] = None, user=Depends(require_role("admin", "collector"))):
     """Payments logged by a collector. Collectors only see their own; admins may omit the name to get all payments."""
     if user["role"] == "collector":
-        collector_name = user["name"]
-    rows = get_collector_payments_db(collector_name or None)
+        rows = get_collector_payments_db(user["name"], membership_id=user["membership_id"])
+    else:
+        rows = get_collector_payments_db(collector_name or None)
     return [LoanPaymentWithBorrower(**r) for r in rows]
 
 
+def _payment_for_change(payment_id: str, user: Dict[str, Any], verb: str):
+    """Load a payment and its loan for an edit/delete, enforcing who may change it and when."""
+    db = get_db_client()
+    payment_ref = db.collection("loan_payments").document(payment_id)
+    payment_doc = payment_ref.get()
+    if not payment_doc.exists:
+        raise HTTPException(status_code=404, detail="Payment not found")
+    payment = payment_doc.to_dict()
+    if user["role"] == "collector" and not _owns_payment(payment, user):
+        raise HTTPException(status_code=403, detail=f"You can only {verb} your own collections")
+    loan_ref, loan = _get_loan_or_404(payment["loan_id"])
+    if _is_archived(loan):
+        # Changing it would silently bring the borrower's totals back to life outside the recycle bin
+        raise HTTPException(status_code=409, detail="This borrower is in the Recycle Bin. Restore the borrower first, then correct the payment.")
+    return payment_ref, payment, loan_ref, loan
+
+
 @app.patch("/api/collector/payments/{payment_id}")
-async def update_collector_payment(
+def update_collector_payment(
     payment_id: str,
     body: LoanPaymentUpdate,
     user=Depends(require_role("admin", "collector")),
 ):
     """Correct a mis-entered collection (wrong amount/date/method). Recomputes the loan's totals."""
-    db = get_db_client()
     with db_lock:
-        payment_ref = db.collection("loan_payments").document(payment_id)
-        payment_doc = payment_ref.get()
-        if not payment_doc.exists:
-            raise HTTPException(status_code=404, detail="Payment not found")
-        payment = payment_doc.to_dict()
-        if user["role"] == "collector" and payment.get("collector_name") != user["name"]:
-            raise HTTPException(status_code=403, detail="You can only edit your own collections")
+        payment_ref, payment, loan_ref, loan = _payment_for_change(payment_id, user, "edit")
 
-        loan_ref, loan = _get_loan_or_404(payment["loan_id"])
-
-        old_amount = float(payment.get("amount", 0) or 0)
-        new_amount = body.amount
-        was_paid_day = old_amount > 0
-        is_paid_day = new_amount > 0
-
-        new_collected = max(0.0, (loan.get("collected_amount", 0) or 0) - old_amount + new_amount)
-        new_pending = (loan.get("due_amount", 0) or 0) - new_collected
-        new_days_paid = (loan.get("total_days_paid", 0) or 0)
-        new_days_not_paid = (loan.get("total_days_not_paid", 0) or 0)
+        old_amount, new_amount = _money(payment.get("amount")), _money(body.amount)
+        old_penalty = _money(payment.get("penalty_amount"))
+        new_penalty = old_penalty if body.penalty_amount is None else _money(body.penalty_amount)
+        due, collected = _money(loan.get("due_amount")), _money(loan.get("collected_amount"))
+        new_collected = _money(max(0.0, collected - old_amount + new_amount))
+        if new_collected > due:
+            raise HTTPException(status_code=400, detail=(
+                f"With this change the borrower would have paid {_inr(new_collected)}, more than the {_inr(due)} due. "
+                "Please check the amount."))
+        new_pending = _money(due - new_collected)
+        was_paid_day, is_paid_day = old_amount > 0, new_amount > 0
+        new_days_paid = int(loan.get("total_days_paid", 0) or 0)
+        new_days_not_paid = int(loan.get("total_days_not_paid", 0) or 0)
         if was_paid_day != is_paid_day:
             new_days_paid = max(0, new_days_paid + (1 if is_paid_day else -1))
             new_days_not_paid = max(0, new_days_not_paid + (-1 if is_paid_day else 1))
-        new_status = "closed" if new_pending <= 0 else "active"
 
-        loan_ref.update({
+        loan_changes = {
             "collected_amount": new_collected,
             "pending_amount": new_pending,
+            "penalty_collected": _money(max(0.0, _money(loan.get("penalty_collected")) - old_penalty + new_penalty)),
             "total_days_paid": new_days_paid,
             "total_days_not_paid": new_days_not_paid,
-            "status": new_status,
+            "status": _status_for(new_pending),
             "updated_at": _now(),
             "updated_by": user["name"],
-        })
-
-        payment_ref.update({
+        }
+        payment_changes = {
             "amount": new_amount,
-            "payment_method": body.payment_method,
+            "penalty_amount": new_penalty,
+            # Left out = keep what was recorded (a GPay payment is never silently turned into Cash)
+            "payment_method": body.payment_method or payment.get("payment_method") or "Cash",
             "payment_date": body.payment_date or payment.get("payment_date"),
             "notes": body.notes if body.notes is not None else payment.get("notes"),
             "edited_at": _now(),
             "edited_by": user["name"],
-        })
-        updated_payment = payment_ref.get().to_dict()
-        updated_loan = loan_ref.get().to_dict()
+        }
+        with atomic():
+            loan_ref.update(loan_changes)
+            payment_ref.update(payment_changes)
+            _write_audit(user["name"], "PAYMENT_EDITED",
+                         f"Edited payment {payment_id} for {loan.get('customer_name', 'unknown borrower')}: "
+                         f"₹{old_amount:,.0f} → ₹{new_amount:,.0f}")
+        updated_payment = {**payment, **payment_changes}
+        updated_loan = {**loan, **loan_changes}
 
-    _write_audit(user["name"], "PAYMENT_EDITED", f"Edited payment {payment_id} for {loan.get('customer_name', 'unknown borrower')}: ₹{old_amount:,.0f} → ₹{new_amount:,.0f}")
     return {
         "status": "success",
         "data": {**updated_payment, "customer_name": loan.get("customer_name"), "customer_phone": loan.get("customer_phone")},
@@ -2088,44 +2409,35 @@ async def update_collector_payment(
 
 
 @app.delete("/api/collector/payments/{payment_id}")
-async def delete_collector_payment(
+def delete_collector_payment(
     payment_id: str,
     user=Depends(require_role("admin", "collector")),
 ):
     """Remove a wrongly recorded collection. Recomputes the loan's totals."""
-    db = get_db_client()
     with db_lock:
-        payment_ref = db.collection("loan_payments").document(payment_id)
-        payment_doc = payment_ref.get()
-        if not payment_doc.exists:
-            raise HTTPException(status_code=404, detail="Payment not found")
-        payment = payment_doc.to_dict()
-        if user["role"] == "collector" and payment.get("collector_name") != user["name"]:
-            raise HTTPException(status_code=403, detail="You can only delete your own collections")
+        payment_ref, payment, loan_ref, loan = _payment_for_change(payment_id, user, "delete")
 
-        loan_ref, loan = _get_loan_or_404(payment["loan_id"])
-
-        amount = float(payment.get("amount", 0) or 0)
+        amount, penalty = _money(payment.get("amount")), _money(payment.get("penalty_amount"))
         was_paid_day = amount > 0
-        new_collected = max(0.0, (loan.get("collected_amount", 0) or 0) - amount)
-        new_pending = (loan.get("due_amount", 0) or 0) - new_collected
-        new_days_paid = max(0, (loan.get("total_days_paid", 0) or 0) - (1 if was_paid_day else 0))
-        new_days_not_paid = max(0, (loan.get("total_days_not_paid", 0) or 0) - (0 if was_paid_day else 1))
-        new_status = "closed" if new_pending <= 0 else "active"
-
-        loan_ref.update({
+        new_collected = _money(max(0.0, _money(loan.get("collected_amount")) - amount))
+        new_pending = _money(_money(loan.get("due_amount")) - new_collected)
+        loan_changes = {
             "collected_amount": new_collected,
             "pending_amount": new_pending,
-            "total_days_paid": new_days_paid,
-            "total_days_not_paid": new_days_not_paid,
-            "status": new_status,
+            "penalty_collected": _money(max(0.0, _money(loan.get("penalty_collected")) - penalty)),
+            "total_days_paid": max(0, int(loan.get("total_days_paid", 0) or 0) - (1 if was_paid_day else 0)),
+            "total_days_not_paid": max(0, int(loan.get("total_days_not_paid", 0) or 0) - (0 if was_paid_day else 1)),
+            "status": _status_for(new_pending),
             "updated_at": _now(),
             "updated_by": user["name"],
-        })
-        payment_ref.delete()
-        updated_loan = loan_ref.get().to_dict()
+        }
+        with atomic():
+            loan_ref.update(loan_changes)
+            payment_ref.delete()
+            _write_audit(user["name"], "PAYMENT_DELETED",
+                         f"Deleted ₹{amount:,.0f} payment {payment_id} for {loan.get('customer_name', 'unknown borrower')}")
+        updated_loan = {**loan, **loan_changes}
 
-    _write_audit(user["name"], "PAYMENT_DELETED", f"Deleted ₹{amount:,.0f} payment {payment_id} for {loan.get('customer_name', 'unknown borrower')}")
     return {"status": "success", "loan": updated_loan}
 
 
@@ -2134,13 +2446,13 @@ async def delete_collector_payment(
 # ==============================
 
 @app.post("/api/ai/voice-to-ledger/", response_model=VoiceToLedgerResponse)
-async def process_voice_ledger(user=Depends(require_admin)):
+def process_voice_ledger(user=Depends(require_admin)):
     mock_parsed_data = {"action": "GOT", "amount": 500.0, "name": "Ramesh", "confidence": 0.95}
     return VoiceToLedgerResponse(**mock_parsed_data)
 
 
 @app.get("/api/ai/forecasting/")
-async def get_cashflow_forecast(user=Depends(require_admin)):
+def get_cashflow_forecast(user=Depends(require_admin)):
     return {
         "forecast_dates": ["2024-05-01", "2024-05-02"],
         "expected_inflows": [1200, 1500],
@@ -2242,13 +2554,26 @@ def platform_extend_trial(org_id: str, body: ExtendTrialRequest, user=Depends(re
     return subscriptions.extend_trial(org_id, body.days, f"{user['name']} ({user['phone']})", body.reason)
 
 
+@app.post("/api/platform/organizations/{org_id}/restore")
+def platform_restore_organization(org_id: str, body: RestoreOrgRequest, user=Depends(require_platform_admin)):
+    """Undo an owner's deletion request (within the retention period): everyone can sign in again."""
+    org = identity.get_org(org_id)
+    if not org:
+        raise HTTPException(status_code=404, detail="Organisation not found")
+    if org.get("status") != "deletion_requested":
+        raise HTTPException(status_code=400, detail="This organisation is not waiting for deletion.")
+    identity.set_org_status(org_id, "active", restored_at=_now(), restored_by=user["phone"])
+    subscriptions._audit(org_id, f"{user['name']} ({user['phone']})", "ORG_RESTORED", body.reason)
+    return subscriptions.platform_detail(org_id)
+
+
 @app.post("/api/platform/subscriptions/{org_id}/set-status")
 def platform_set_status(org_id: str, body: SetSubscriptionStatusRequest, user=Depends(require_platform_admin)):
     return subscriptions.set_status(org_id, body.status, body.end_at, f"{user['name']} ({user['phone']})", body.reason)
 
 
 @app.get("/api/reminders/policy/")
-async def get_reminder_policy():
+def get_reminder_policy():
     return {
         "channel": "whatsapp",
         "day_offsets": list(WHATSAPP_REMINDER_DAY_OFFSETS),

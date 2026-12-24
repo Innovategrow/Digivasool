@@ -9,6 +9,7 @@ import {
   FileDown, ArrowUpDown, Eye, Trash2, Pencil, MoreVertical, ArrowLeft, History, Store, UserCheck,
 } from 'lucide-react';
 import { apiFetch, fetchList, newIdempotencyKey, readCachedList, readError, writeCachedList } from '../../utils/api';
+import { todayLocal } from '../../utils/dates';
 import { API_BASE_URL } from '../../config';
 import { useAuth } from '../../context/AuthContext';
 import { useLanguage } from '../../context/LanguageContext';
@@ -19,6 +20,7 @@ import { downloadBorrowerPdf } from '../../utils/borrowerPdf';
 import BottomSheet from '../../components/BottomSheet';
 import ConfirmDialog from '../../components/ConfirmDialog';
 import { useToast } from '../../components/Toast';
+import { useCanWrite } from '../../context/SubscriptionContext';
 
 function resolveProofUrl(url) {
   if (!url) return '';
@@ -139,6 +141,9 @@ function MergeModal({ loans, onClose, onMerge }) {
   const { t } = useLanguage();
   const [selected, setSelected] = useState([]);
   const toggle = (id) => setSelected(s => s.includes(id) ? s.filter(x => x !== id) : s.length < 2 ? [...s, id] : s);
+  const nameOf = (id) => loans.find(l => l.id === id)?.customer_name || '';
+  // The FIRST borrower tapped is kept; the second one's loan and payments move into it (cannot be undone)
+  const roleOf = (id) => (selected[0] === id ? 'Keep' : selected[1] === id ? 'Merge into kept' : '');
 
   return (
     <div style={{ position: 'fixed', inset: 0, background: 'rgba(15,23,42,.5)', backdropFilter: 'blur(6px)', zIndex: 2000, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '16px' }}>
@@ -157,13 +162,24 @@ function MergeModal({ loans, onClose, onMerge }) {
                 <div style={{ fontWeight: 700 }}>{b.customer_name}</div>
                 <div style={{ fontSize: 12, color: 'var(--text-2)' }}>{b.customer_phone || t('noPhone')} · {t('outstandingColon')} ₹{b.pending_amount.toLocaleString()}</div>
               </div>
-              {selected.includes(b.id) && <Check size={18} style={{ color: 'var(--green)' }} />}
+              {selected.includes(b.id) && (
+                <span className={`badge ${selected[0] === b.id ? 'badge-green' : 'badge-amber'}`}>{roleOf(b.id)}</span>
+              )}
             </div>
           ))}
         </div>
+        {selected.length === 2 && (
+          <div style={{ fontSize: 13, background: 'var(--surface-2)', border: '1px solid var(--border)', borderRadius: 12, padding: '10px 12px', marginBottom: 12 }}>
+            <strong>{nameOf(selected[1])}</strong> will be merged into <strong>{nameOf(selected[0])}</strong>: their amounts and payments
+            move to {nameOf(selected[0])}. This cannot be undone.
+            <button type="button" className="login-link" style={{ display: 'block', marginTop: 6 }}
+              onClick={() => setSelected(([a, b]) => [b, a])}>Swap: keep {nameOf(selected[1])} instead</button>
+          </div>
+        )}
         <button className="save-btn" style={{ width: '100%' }} disabled={selected.length !== 2}
           onClick={() => { onMerge(selected[0], selected[1]); onClose(); }}>
-          <GitMerge size={16} style={{ marginRight: '6px', verticalAlign: 'text-bottom' }} /> {t('mergeSelected')}
+          <GitMerge size={16} style={{ marginRight: '6px', verticalAlign: 'text-bottom' }} />
+          {selected.length === 2 ? `Merge ${nameOf(selected[1])} into ${nameOf(selected[0])}` : t('mergeSelected')}
         </button>
       </div>
     </div>
@@ -186,8 +202,9 @@ function getLoanMetrics(loan) {
   const collectedAmount = loan.collected_amount || 0;
   const progress = dueAmount > 0 ? Math.min((collectedAmount / dueAmount) * 100, 100) : 0;
   const isSettled = pendingAmount <= 0;
-  const dueDate = loan.closing_date ? new Date(loan.closing_date) : null;
-  const isOverdue = !isSettled && dueDate && !Number.isNaN(dueDate.getTime()) && dueDate < new Date();
+  // Overdue from the day AFTER the due date, by the local calendar (the same rule as the dashboard)
+  const dueDate = String(loan.closing_date || '').slice(0, 10);
+  const isOverdue = !isSettled && /^\d{4}-\d{2}-\d{2}$/.test(dueDate) && dueDate < todayLocal();
   const status = isSettled ? 'settled' : isOverdue ? 'overdue' : loan.status || 'active';
   return { dueAmount, pendingAmount, collectedAmount, progress, status };
 }
@@ -201,14 +218,18 @@ function StatusBadge({ status }) {
 function PaymentHistorySection({ loanId }) {
   const [payments, setPayments] = useState([]);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState('');
   const [expandedId, setExpandedId] = useState(null);
 
   useEffect(() => {
     let cancelled = false;
     apiFetch(`/api/loans/${loanId}/payments`)
-      .then(r => r.json())
+      .then(async r => {
+        if (!r.ok) throw new Error(await readError(r, 'Could not load the payment history.'));
+        return r.json();
+      })
       .then(data => { if (!cancelled) setPayments(Array.isArray(data) ? data : []); })
-      .catch(() => { if (!cancelled) setPayments([]); })
+      .catch(err => { if (!cancelled) setLoadError(err.message || 'Could not load the payment history.'); })
       .finally(() => { if (!cancelled) setLoading(false); });
     return () => { cancelled = true; };
   }, [loanId]);
@@ -221,11 +242,11 @@ function PaymentHistorySection({ loanId }) {
       </div>
     );
   }
-  if (payments.length === 0) {
+  if (loadError || payments.length === 0) {
     return (
       <div className="customer-payment-history">
         <SectionLabel>Payment History</SectionLabel>
-        <div className="muted-note">No payments recorded yet.</div>
+        <div className="muted-note" role={loadError ? 'alert' : undefined}>{loadError || 'No payments recorded yet.'}</div>
       </div>
     );
   }
@@ -334,6 +355,14 @@ function CollectorPicker({ value, onChange, error }) {
     <div className="form-group">
       <label className="form-label">Assigned collectors ({chosen.length}/{MAX_COLLECTORS})</label>
       <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+        {chosen.filter(name => names.length > 0 && !names.includes(name)).map(name => (
+          // Assigned earlier but no longer an active collector: it must be removable, or every save is refused
+          <button key={`gone-${name}`} type="button" onClick={() => toggle(name)} aria-pressed="true" title="No longer a collector. Tap to remove."
+            style={{ display: 'inline-flex', alignItems: 'center', gap: 6, padding: '8px 12px', borderRadius: 20, fontSize: 13, fontWeight: 700,
+              cursor: 'pointer', border: '1px solid var(--red)', background: 'var(--red-soft)', color: 'var(--red)' }}>
+            <X size={14} /> {name} (removed)
+          </button>
+        ))}
         {names.map(name => {
           const on = chosen.includes(name);
           const full = !on && chosen.length >= MAX_COLLECTORS;
@@ -789,7 +818,8 @@ export default function Members({ readOnly = false, basePath = '/borrowers' }) {
     { value: 'balance',  label: t('highestBalance') },
     { value: 'location', label: t('byArea') },
   ];
-  const canManage = !readOnly && user?.role === 'admin';
+  const canWrite = useCanWrite();           // false while the subscription has ended (view-only)
+  const canManage = !readOnly && canWrite && user?.role === 'admin';
   // Open with the last saved list (if any) and refresh it in the background.
   const [cachedLoans] = useState(() => readCachedList('/api/loans/'));
   const [loans, setLoans] = useState(() => cachedLoans || []);
@@ -855,9 +885,12 @@ export default function Members({ readOnly = false, basePath = '/borrowers' }) {
         body: JSON.stringify({ primary_loan_id: id1, secondary_loan_id: id2 }),
       });
       if (!res.ok) throw new Error(await readError(res, 'Merge failed'));
-      const refreshRes = await apiFetch('/api/loans/');
-      setLoans(await refreshRes.json());
       showToast('Borrowers merged successfully');
+      try {
+        setLoans(await fetchList('/api/loans/', 'Could not refresh the list.'));
+      } catch {
+        setLoans(current => current.filter(l => l.id !== id2));   // merged; the list refreshes on the next visit
+      }
     } catch (err) {
       showToast(`Could not merge borrowers. ${err.message}`, 'error');
     } finally {
@@ -939,7 +972,7 @@ export default function Members({ readOnly = false, basePath = '/borrowers' }) {
     shop_name: '', aadhaar_number: '',
     guarantor_name: '', guarantor_phone: '', guarantor_address: '',
     amount: '', interest_rate: '18', monthly_interest_amount: '', field_visit_charge: '', document_fee: '', processing_fee: '',
-    startDate: new Date().toISOString().split('T')[0],
+    startDate: todayLocal(),
     closeDate: '', repaymentFreq: 'monthly', repaymentAmount: '', preferred_language: 'en',
   });
   const [disburseResult, setDisburseResult] = useState(null);
@@ -1012,7 +1045,7 @@ export default function Members({ readOnly = false, basePath = '/borrowers' }) {
       shop_name: '', aadhaar_number: '',
       guarantor_name: '', guarantor_phone: '', guarantor_address: '',
       amount: '', interest_rate: '18', monthly_interest_amount: '', field_visit_charge: '', document_fee: '', processing_fee: '',
-      startDate: new Date().toISOString().split('T')[0],
+      startDate: todayLocal(),
       closeDate: '', repaymentFreq: 'monthly', repaymentAmount: '', preferred_language: 'en',
     });
   };
@@ -1024,6 +1057,9 @@ export default function Members({ readOnly = false, basePath = '/borrowers' }) {
       showToast('Name, Phone, Coimbatore area, Amount and Due Date are required.', 'error'); return;
     }
     if (!formData.assigned_collectors.length) { showToast('Assign at least one collector to this borrower.', 'error'); return; }
+    // Without an instalment amount there is no schedule, and the dashboard can't say what is due each day
+    if (!(parseFloat(formData.repaymentAmount) > 0)) { showToast('Enter the amount per instalment.', 'error'); return; }
+    if (parseFloat(formData.repaymentAmount) > parseFloat(formData.amount)) { showToast('The instalment cannot be more than the loan amount.', 'error'); return; }
     if (!termsAccepted) { showToast(t('termsRequired'), 'error'); return; }
     // One key per borrower being added, reused on retry, so a double tap never creates two loans
     if (!createKeyRef.current) createKeyRef.current = newIdempotencyKey();
@@ -1085,6 +1121,9 @@ export default function Members({ readOnly = false, basePath = '/borrowers' }) {
     finally { setLoading(false); }
   };
 
+
+  // Area filter: the built-in areas plus any area typed in for a borrower (so every borrower can be filtered)
+  const areaOptions = [...new Set([...ZONES, ...loans.map(l => (l.zone || '').trim()).filter(Boolean)])];
 
   const visibleLoans = loans.filter(l => {
     const metrics = getLoanMetrics(l);
@@ -1245,7 +1284,7 @@ export default function Members({ readOnly = false, basePath = '/borrowers' }) {
             <MapPin size={15} />
             <select value={zoneFilter} onChange={e => updateZoneFilter(e.target.value)} aria-label="Area filter">
               <option value="all">All areas</option>
-              {ZONES.map(z => <option key={z} value={z}>{z}</option>)}
+              {areaOptions.map(z => <option key={z} value={z}>{z}</option>)}
             </select>
           </label>
           {user?.role === 'admin' && (
@@ -1514,7 +1553,7 @@ export default function Members({ readOnly = false, basePath = '/borrowers' }) {
               </div>
 
               <div className="form-group">
-                <label className="form-label">{t('amountPerInstallment')}</label>
+                <label className="form-label">{t('amountPerInstallment')} *</label>
                 <IconInput icon={<IndianRupee size={16} />}>
                   <input min="0" step="0.01" type="number" className="form-input" placeholder="e.g. 500" {...field('repaymentAmount')} />
                 </IconInput>

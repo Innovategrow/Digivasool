@@ -6,13 +6,13 @@ import { useAuth } from '../../context/AuthContext';
 import { useToast } from '../../components/Toast';
 import { apiFetch, fetchList, newIdempotencyKey, readCachedList, readError } from '../../utils/api';
 import { API_BASE_URL } from '../../config';
+import { saveFile } from '../../utils/saveFile';
+import { useCanWrite, READ_ONLY_HINT } from '../../context/SubscriptionContext';
 import {
   ArrowLeft,
   Banknote,
-  Bell,
   Calendar,
   CheckCircle2,
-  ChevronDown,
   Check,
   Clock3,
   Download,
@@ -20,16 +20,15 @@ import {
   Filter,
   Image as ImageIcon,
   MessageCircle,
-  MoreHorizontal,
   Phone,
   Pencil,
-  Plus,
   Search,
   Send,
   SlidersHorizontal,
   Trash2,
   Upload,
   UserRound,
+  Users,
   Wallet,
   X,
 } from 'lucide-react';
@@ -89,11 +88,11 @@ function timeAgo(dateValue) {
   if (Number.isNaN(date.getTime())) return 'Recently';
   const diff = Date.now() - date.getTime();
   const mins = Math.max(1, Math.floor(diff / 60000));
-  if (mins < 60) return `${mins} minutes ago`;
+  const ago = (n, unit) => `${n} ${unit}${n === 1 ? '' : 's'} ago`;
+  if (mins < 60) return ago(mins, 'minute');
   const hours = Math.floor(mins / 60);
-  if (hours < 24) return `${hours} hours ago`;
-  const days = Math.floor(hours / 24);
-  return `${days} days ago`;
+  if (hours < 24) return ago(hours, 'hour');
+  return ago(Math.floor(hours / 24), 'day');
 }
 
 function formatDate(dateValue) {
@@ -129,8 +128,10 @@ export default function CollectPayment() {
   const [loans, setLoans] = useState(() => collectable(readCachedList('/api/loans/') || []));
   const [payments, setPayments] = useState([]);
   const [selectedLoan, setSelectedLoan] = useState(null);
-  const [activePartyType, setActivePartyType] = useState('customers');
   const [activeDetailTab, setActiveDetailTab] = useState('report');
+  const [historyError, setHistoryError] = useState('');
+  const [busyPaymentId, setBusyPaymentId] = useState(null);   // an edit or delete in progress
+  const canWrite = useCanWrite();                               // false while the subscription has ended
   const [searchQuery, setSearchQuery] = useState('');
   const [sortBy, setSortBy] = useState('balance');
   const [showFilters, setShowFilters] = useState(false);
@@ -176,14 +177,31 @@ export default function CollectPayment() {
 
   useEffect(() => {
     if (!selectedLoan?.id) return;
+    let cancelled = false;          // a slow answer for the previous borrower must never land on this one
     apiFetch(`/api/loans/${selectedLoan.id}/payments`)
-      .then(r => r.json())
-      .then(data => setPayments(Array.isArray(data) ? data : []))
-      .catch(() => setPayments([]));
+      .then(async r => {
+        if (!r.ok) throw new Error(await readError(r, 'Could not load transactions.'));
+        return r.json();
+      })
+      .then(data => { if (!cancelled) { setPayments(Array.isArray(data) ? data : []); setHistoryError(''); } })
+      .catch(err => { if (!cancelled) setHistoryError(err.message); });
+    return () => { cancelled = true; };
   }, [selectedLoan?.id]);
 
+  // Opening or leaving a borrower starts from a clean slate: no other borrower's history, edit or typed amount
+  function openLoan(loan) {
+    setPayments([]);
+    setHistoryError('');
+    setEditingPayment(null);
+    setAmount('');
+    setNotes('');
+    setPaymentMethod('Cash');
+    setPaymentDate(localDateInputValue());
+    setActiveDetailTab('report');
+    setSelectedLoan(loan);
+  }
+
   const filteredLoans = useMemo(() => {
-    if (activePartyType === 'suppliers') return [];
     const query = searchQuery.trim().toLowerCase();
     let list = loans;
     if (query) {
@@ -199,7 +217,7 @@ export default function CollectPayment() {
       if (sortBy === 'recent') return new Date(b.created_at || 0) - new Date(a.created_at || 0);
       return Number(b.pending_amount || 0) - Number(a.pending_amount || 0);
     });
-  }, [activePartyType, loans, searchQuery, sortBy]);
+  }, [loans, searchQuery, sortBy]);
 
   const totals = useMemo(() => ({
     due: loans.reduce((sum, loan) => sum + Number(loan.due_amount || 0), 0),
@@ -261,7 +279,7 @@ export default function CollectPayment() {
   function startEditingPayment(payment) {
     setEditingPayment({
       ...payment,
-      amount: String(payment.amount || ''),
+      amount: String(payment.amount ?? ''),          // a ₹0 "not paid" entry opens as 0, not blank
       payment_date: localDateInputValue(payment.payment_date),
       payment_method: payment.payment_method || 'Cash',
       notes: payment.notes || '',
@@ -269,37 +287,45 @@ export default function CollectPayment() {
   }
 
   async function savePaymentEdit() {
-    if (!editingPayment || !editingPayment.amount || !editingPayment.payment_date) return;
-    const response = await apiFetch(`/api/collector/payments/${editingPayment.id}`, {
-      method: 'PATCH',
-      body: JSON.stringify({
-        amount: Number(editingPayment.amount),
-        payment_method: editingPayment.payment_method,
-        payment_date: paymentDateIso(editingPayment.payment_date),
-        notes: editingPayment.notes || '',
-      }),
-    });
-    const data = await response.json();
-    if (!response.ok) {
-      alert(data.detail || 'Could not update transaction');
-      return;
+    if (!editingPayment || editingPayment.amount === '' || !editingPayment.payment_date || busyPaymentId) return;
+    setBusyPaymentId(editingPayment.id);
+    try {
+      const response = await apiFetch(`/api/collector/payments/${editingPayment.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          amount: Number(editingPayment.amount),
+          payment_method: editingPayment.payment_method,
+          payment_date: paymentDateIso(editingPayment.payment_date),
+          notes: editingPayment.notes || '',
+        }),
+      });
+      if (!response.ok) throw new Error(await readError(response, 'Could not update transaction'));
+      const data = await response.json();
+      setPayments(current => current.map(payment => payment.id === data.data.id ? { ...payment, ...data.data } : payment));
+      syncUpdatedLoan(data.loan);
+      setEditingPayment(null);
+    } catch (err) {
+      alert(err.message || 'Could not update transaction');
+    } finally {
+      setBusyPaymentId(null);
     }
-    setPayments(current => current.map(payment => payment.id === data.data.id ? { ...payment, ...data.data } : payment));
-    syncUpdatedLoan(data.loan);
-    setEditingPayment(null);
   }
 
   async function deletePayment(payment) {
-    if (!window.confirm(`Delete ${money(payment.amount)} from this customer report?`)) return;
-    const response = await apiFetch(`/api/collector/payments/${payment.id}`, { method: 'DELETE' });
-    const data = await response.json();
-    if (!response.ok) {
-      alert(data.detail || 'Could not delete transaction');
-      return;
+    if (busyPaymentId || !window.confirm(`Delete ${money(payment.amount)} from this customer report?`)) return;
+    setBusyPaymentId(payment.id);
+    try {
+      const response = await apiFetch(`/api/collector/payments/${payment.id}`, { method: 'DELETE' });
+      if (!response.ok) throw new Error(await readError(response, 'Could not delete transaction'));
+      const data = await response.json();
+      setPayments(current => current.filter(item => item.id !== payment.id));
+      syncUpdatedLoan(data.loan);
+      if (editingPayment?.id === payment.id) setEditingPayment(null);
+    } catch (err) {
+      alert(err.message || 'Could not delete transaction');
+    } finally {
+      setBusyPaymentId(null);
     }
-    setPayments(current => current.filter(item => item.id !== payment.id));
-    syncUpdatedLoan(data.loan);
-    if (editingPayment?.id === payment.id) setEditingPayment(null);
   }
 
   function resetPayment(keepCustomer = false) {
@@ -307,7 +333,7 @@ export default function CollectPayment() {
     setAmount('');
     setPaymentDate(localDateInputValue());
     setNotes('');
-    if (!keepCustomer) setSelectedLoan(null);
+    if (!keepCustomer) openLoan(null);
   }
 
   if (successData) {
@@ -330,12 +356,11 @@ export default function CollectPayment() {
     const successActions = (
       <>
         <div className="collector-success-actions">
-          <button type="button" className="collector-outline-action" disabled title="Disbursement is not available for collectors yet">
-            <Wallet size={18} /> YOU GAVE ₹
-          </button>
-          <button type="button" className="collector-outline-action active" onClick={() => resetPayment(true)}>
-            <Banknote size={18} /> YOU GOT ₹
-          </button>
+          {Number(successData.data?.pending_amount) > 0 && (
+            <button type="button" className="collector-outline-action active" style={{ flex: 1 }} onClick={() => resetPayment(true)}>
+              <Banknote size={18} /> ADD ANOTHER PAYMENT
+            </button>
+          )}
         </div>
         <button className="collector-done-btn" type="button" onClick={() => resetPayment(false)}>DONE</button>
       </>
@@ -365,10 +390,7 @@ export default function CollectPayment() {
         setDownloading('image');
         try {
           const canvas = await html2canvas(receiptRef.current, { backgroundColor: '#ffffff', scale: 2 });
-          const link = document.createElement('a');
-          link.download = `GPay-Receipt-${receiptId}.png`;
-          link.href = canvas.toDataURL('image/png');
-          link.click();
+          await saveFile({ fileName: `GPay-Receipt-${receiptId}.png`, dataUrl: canvas.toDataURL('image/png') });
         } catch (err) {
           alert('Could not save the receipt image: ' + err.message);
         } finally {
@@ -384,7 +406,7 @@ export default function CollectPayment() {
           const imgData = canvas.toDataURL('image/jpeg', 0.92);
           const pdf = new jsPDF({ unit: 'px', format: [canvas.width, canvas.height] });
           pdf.addImage(imgData, 'JPEG', 0, 0, canvas.width, canvas.height);
-          pdf.save(`GPay-Receipt-${receiptId}.pdf`);
+          await saveFile({ fileName: `GPay-Receipt-${receiptId}.pdf`, blob: pdf.output('blob') });
         } catch (err) {
           alert('Could not save the receipt PDF: ' + err.message);
         } finally {
@@ -469,6 +491,8 @@ export default function CollectPayment() {
 
   if (selectedLoan) {
     const progress = Math.min((Number(selectedLoan.collected_amount || 0) / Number(selectedLoan.due_amount || 1)) * 100, 100);
+    const owed = Number(selectedLoan.pending_amount) || 0;
+    const overLimit = amount !== '' && Number(amount) > owed;
     const whatsappUrl = selectedLoan.customer_phone
       ? `https://wa.me/91${String(selectedLoan.customer_phone).replace(/\D/g, '').slice(-10)}?text=${encodeURIComponent(buildReportMessage(selectedLoan))}`
       : '';
@@ -479,15 +503,17 @@ export default function CollectPayment() {
     return (
       <div className="collector-phone-page">
         <header className="collector-detail-header">
-          <button className="collector-icon-btn" type="button" onClick={() => setSelectedLoan(null)}><ArrowLeft size={21} /></button>
+          <button className="collector-icon-btn" type="button" aria-label="Back to borrowers" onClick={() => openLoan(null)}><ArrowLeft size={21} /></button>
           <div>
             <h1>{selectedLoan.customer_name}</h1>
-            <button type="button">View settings</button>
+            <span style={{ fontSize: 12, opacity: 0.8 }}>
+              {[selectedLoan.account_number && `A/C ${selectedLoan.account_number}`, selectedLoan.zone].filter(Boolean).join(' · ')}
+            </span>
           </div>
           {selectedLoan.customer_phone ? (
-            <a className="collector-icon-btn" href={`tel:${selectedLoan.customer_phone}`}><Phone size={20} /></a>
+            <a className="collector-icon-btn" aria-label="Call borrower" href={`tel:${selectedLoan.customer_phone}`}><Phone size={20} /></a>
           ) : (
-            <button className="collector-icon-btn" type="button"><MoreHorizontal size={20} /></button>
+            <span className="collector-icon-btn" aria-hidden="true" />
           )}
         </header>
 
@@ -498,16 +524,17 @@ export default function CollectPayment() {
           </div>
           <div className="collector-progress-track"><div style={{ width: `${progress}%` }} /></div>
           <div className="collector-reminder-row">
-            <span>Set collection reminder</span>
-            <button type="button" onClick={() => setActiveDetailTab('reminder')}>SET DATE</button>
+            <span>Final due date</span>
+            <strong>{selectedLoan.closing_date || 'Not set'}</strong>
           </div>
         </section>
 
         <section className="collector-payment-entry">
           <div className="collector-amount-input">
             <span>₹</span>
-            <input type="number" min="0" value={amount} onChange={e => setAmount(e.target.value)} placeholder="0" />
+            <input type="number" min="0" max={owed} inputMode="decimal" value={amount} onChange={e => setAmount(e.target.value)} placeholder="0" />
           </div>
+          {overLimit && <div className="form-alert" role="alert">That is more than the {money(owed)} still owed.</div>}
           <button type="button" className="collector-not-paid-toggle" onClick={() => setAmount('0')}>
             Customer didn't pay today? Mark as ₹0
           </button>
@@ -529,7 +556,8 @@ export default function CollectPayment() {
             />
           </label>
           <textarea value={notes} onChange={e => setNotes(e.target.value)} placeholder="Notes (optional)" rows={2} />
-          <button className="collector-primary-action" type="button" disabled={loading || amount === '' || !paymentDate} onClick={handleSave}>
+          {!canWrite && <div className="form-alert" role="alert">{READ_ONLY_HINT}</div>}
+          <button className="collector-primary-action" type="button" disabled={loading || !canWrite || amount === '' || overLimit || !paymentDate} onClick={handleSave}>
             <CheckCircle2 size={18} /> {loading ? 'Saving...' : Number(amount) > 0 ? `YOU GOT ${money(amount)}` : 'SAVE — NOT PAID TODAY'}
           </button>
         </section>
@@ -537,8 +565,7 @@ export default function CollectPayment() {
         <div className="collector-detail-tabs">
           {[
             { id: 'report', icon: FileText, label: 'Report' },
-            { id: 'reminder', icon: Calendar, label: 'Reminder' },
-            { id: 'sms', icon: Send, label: 'SMS' },
+            { id: 'sms', icon: Send, label: 'Remind' },
           ].map(tab => {
             const TabIcon = tab.icon;
             return (
@@ -563,12 +590,16 @@ export default function CollectPayment() {
                   <label>Method<select value={editingPayment.payment_method} onChange={e => setEditingPayment({ ...editingPayment, payment_method: e.target.value })}><option>Cash</option><option>GPay</option></select></label>
                   <label>Notes<input value={editingPayment.notes} onChange={e => setEditingPayment({ ...editingPayment, notes: e.target.value })} /></label>
                 </div>
-                <button className="collector-inline-save" type="button" onClick={savePaymentEdit}><Check size={15} /> SAVE</button>
+                <button className="collector-inline-save" type="button" disabled={busyPaymentId === editingPayment.id} onClick={savePaymentEdit}>
+                  <Check size={15} /> {busyPaymentId === editingPayment.id ? 'SAVING…' : 'SAVE'}
+                </button>
               </div>
             )}
-            {payments.length === 0 ? (
+            {historyError ? (
+              <div className="collector-empty" role="alert">{historyError}</div>
+            ) : payments.length === 0 ? (
               <div className="collector-empty">No transactions recorded yet.</div>
-            ) : payments.slice().reverse().map(payment => {
+            ) : payments.map(payment => {
               const when = formatDate(payment.payment_date);
               const isGPayPayment = payment.payment_method === 'GPay';
               return (
@@ -582,8 +613,8 @@ export default function CollectPayment() {
                       <span className="collector-got-label">{Number(payment.amount) > 0 ? 'YOU GOT' : 'NOT PAID'}</span>
                       <strong>{money(payment.amount)}</strong>
                       <div className="collector-row-actions">
-                        <button type="button" title="Edit transaction" onClick={() => startEditingPayment(payment)}><Pencil size={13} /></button>
-                        <button type="button" title="Delete transaction" onClick={() => deletePayment(payment)}><Trash2 size={13} /></button>
+                        <button type="button" title="Edit transaction" disabled={!!busyPaymentId || !canWrite} onClick={() => startEditingPayment(payment)}><Pencil size={13} /></button>
+                        <button type="button" title="Delete transaction" disabled={!!busyPaymentId || !canWrite} onClick={() => deletePayment(payment)}><Trash2 size={13} /></button>
                       </div>
                     </div>
                   </div>
@@ -622,17 +653,6 @@ export default function CollectPayment() {
           </section>
         )}
 
-        {activeDetailTab === 'reminder' && (
-          <section className="collector-action-panel">
-            <div>
-              <Clock3 size={18} />
-              <span>Next due date</span>
-              <strong>{selectedLoan.closing_date || 'Not set'}</strong>
-            </div>
-            <button type="button" onClick={() => alert('Reminder date can be set once the reminder endpoint is enabled for collectors.')}>SET DATE</button>
-          </section>
-        )}
-
         {activeDetailTab === 'sms' && (
           <section className="collector-action-panel">
             <div>
@@ -654,18 +674,10 @@ export default function CollectPayment() {
     <div className="collector-phone-page">
       <header className="collector-home-header">
         <div>
-          <button className="collector-name-btn" type="button">
-            {user.name || 'Collector'} <ChevronDown size={16} />
-          </button>
+          <div className="collector-name-btn">{user.name || 'Collector'}</div>
           <p>DigiVasool field collections</p>
         </div>
-        <button className="collector-profile-btn" type="button"><Bell size={18} /></button>
       </header>
-
-      <div className="collector-party-tabs">
-        <button className={activePartyType === 'customers' ? 'active' : ''} type="button" onClick={() => setActivePartyType('customers')}>Customers</button>
-        <button className={activePartyType === 'suppliers' ? 'active' : ''} type="button" onClick={() => setActivePartyType('suppliers')}>Suppliers</button>
-      </div>
 
       <section className="collector-summary-card">
         <div><span>You will receive</span><strong>{money(totals.due)}</strong></div>
@@ -702,10 +714,10 @@ export default function CollectPayment() {
       <section className="collector-customer-list">
         {filteredLoans.length === 0 ? (
           <div className="collector-empty">
-            {activePartyType === 'suppliers' ? 'No suppliers are connected to this collector account.' : 'No customers match your search.'}
+            {searchQuery.trim() ? 'No customers match your search.' : 'No borrowers to collect from right now. Your admin assigns borrowers to you.'}
           </div>
         ) : filteredLoans.map(loan => (
-          <article key={loan.id} className="collector-customer-row" onClick={() => setSelectedLoan(loan)}>
+          <article key={loan.id} className="collector-customer-row" onClick={() => openLoan(loan)}>
             <div className="collector-avatar">{initials(loan.customer_name)}</div>
             <div className="collector-row-main">
               <h3>{loan.customer_name}</h3>
@@ -716,7 +728,7 @@ export default function CollectPayment() {
               {loan.customer_phone ? (
                 <a href={`https://wa.me/91${String(loan.customer_phone).replace(/\D/g, '').slice(-10)}?text=${encodeURIComponent(buildReportMessage(loan))}`} target="_blank" rel="noreferrer" onClick={e => e.stopPropagation()}>REMIND</a>
               ) : (
-                <button type="button" onClick={e => e.stopPropagation()}>REMIND</button>
+                <button type="button" disabled title="No phone number" onClick={e => e.stopPropagation()}>REMIND</button>
               )}
             </div>
           </article>
@@ -726,7 +738,7 @@ export default function CollectPayment() {
       {/* Keeps the last rows clear of the floating button below. */}
       <div aria-hidden="true" style={{ height: 64 }} />
       <button className="collector-add-customer" type="button" onClick={() => navigate('/collector/borrowers')}>
-        <Plus size={19} /> ADD CUSTOMER
+        <Users size={19} /> ALL MY BORROWERS
       </button>
 
     </div>

@@ -1,8 +1,13 @@
-// Printable portfolio report; the browser's print dialog saves it as PDF.
+import { isNativeApp, printOrSavePdf } from './saveFile';
+import { ymd } from './dates';
+
+// Printable portfolio report; the browser's print dialog saves it as PDF (the Android app saves a PDF file).
 const esc = (v) => String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const inr = (v) => '₹' + Number(v || 0).toLocaleString('en-IN');
 
-export function downloadReportPdf({ loans, totals }) {
+export async function downloadReportPdf({ loans, totals }) {
+  const w = isNativeApp() ? null : window.open('', '_blank');     // inside the click, for popup blockers
+  if (!isNativeApp() && !w) return false;
   const summary = [
     ['Total disbursed', totals.disbursed], ['Total collected', totals.collected],
     ['Outstanding', totals.outstanding], ['Expenses', totals.expenses],
@@ -19,8 +24,5 @@ export function downloadReportPdf({ loans, totals }) {
   <div class="cards">${summary}</div>
   <table><thead><tr><th>Borrower</th><th>Status</th><th class="n">Principal</th><th class="n">Collected</th><th class="n">Pending</th></tr></thead><tbody>${rows}</tbody></table>
   <script>window.onload=()=>setTimeout(()=>window.print(),300)</script></body></html>`;
-  const w = window.open('', '_blank');
-  if (!w) return false;
-  w.document.open(); w.document.write(html); w.document.close();
-  return true;
+  return printOrSavePdf({ html, win: w, fileName: `DigiVasool-report-${ymd()}.pdf` });
 }

@@ -18,6 +18,7 @@ If either variable is missing the backup is simply off.
 """
 
 import json
+import re
 import os
 import threading
 from datetime import datetime, timezone
@@ -44,6 +45,9 @@ def is_enabled() -> bool:
     return bool(os.environ.get("GOOGLE_SHEET_ID") and os.environ.get("GOOGLE_SHEETS_CREDENTIALS"))
 
 
+_CONTROL_CHARS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")   # not allowed in .xlsx (a pasted one broke every export)
+
+
 def _cell(v: Any) -> Any:
     if v is None:
         return ""
@@ -53,8 +57,12 @@ def _cell(v: Any) -> Any:
         return v
     if isinstance(v, (dict, list)):
         v = json.dumps(v, ensure_ascii=False, default=str)
-    v = str(v)
-    return "[file]" if v.startswith("data:") else v[:_MAX_CELL]
+    v = _CONTROL_CHARS.sub("", str(v))
+    if v.startswith("data:"):
+        return "[file]"
+    if v[:1] in ("=", "+", "-", "@"):
+        v = "'" + v          # typed text, never a live spreadsheet formula
+    return v[:_MAX_CELL]
 
 
 def _table(docs: List[Dict[str, Any]], preferred: List[str]) -> List[List[Any]]:

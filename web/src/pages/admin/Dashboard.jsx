@@ -5,6 +5,8 @@ import { AlertTriangle, Target, ArrowRight, Activity, IndianRupee, ClipboardList
 import { useState, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { apiFetch } from '../../utils/api';
+import { todayLocal, localDateOf } from '../../utils/dates';
+import { useCanWrite } from '../../context/SubscriptionContext';
 
 function AnimatedNumber({ value, prefix = '', suffix = '' }) {
   const [display, setDisplay] = useState(0);
@@ -64,7 +66,8 @@ export default function Dashboard() {
       .catch(() => {});
   }, []);
 
-  const today = new Date().toISOString().split('T')[0];
+  const canWrite = useCanWrite();
+  const today = todayLocal();
   const todayInstallments = state.installments.filter(i => i.dueDate === today);
   const todayPaid = todayInstallments.filter(i => i.status === 'paid').length;
   const todayPending = todayInstallments.filter(i => i.status !== 'paid').length;
@@ -80,7 +83,7 @@ export default function Dashboard() {
   const [fromDate, setFromDate] = useState(today.slice(0, 8) + '01');
   const [toDate, setToDate] = useState(today);
   const rangePayments = (state.payments || []).filter(p => {
-    const d = String(p.payment_date || '').slice(0, 10);
+    const d = localDateOf(p.payment_date);          // the local (India) day of the payment
     return d && d >= fromDate && d <= toDate;
   });
   const rangeCollected = rangePayments.reduce((s, p) => s + (Number(p.amount) || 0), 0);
@@ -120,8 +123,8 @@ export default function Dashboard() {
         </div>
 
         <div className="mh-quick-row">
-          <button className="mh-quick-btn" onClick={() => navigate('/borrowers?add=1')}><UserPlus size={18} />{t('newLoan')}</button>
-          <button className="mh-quick-btn" onClick={() => navigate('/collection')}><Banknote size={18} />{t('collect')}</button>
+          {canWrite && <button className="mh-quick-btn" onClick={() => navigate('/borrowers?add=1')}><UserPlus size={18} />{t('newLoan')}</button>}
+          {canWrite && <button className="mh-quick-btn" onClick={() => navigate('/collection')}><Banknote size={18} />{t('collect')}</button>}
           <button className="mh-quick-btn" onClick={() => navigate('/reports')}><BarChart3 size={18} />{t('reports')}</button>
         </div>
 

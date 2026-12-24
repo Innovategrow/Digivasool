@@ -1,17 +1,18 @@
 from __future__ import annotations
 
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from typing import Optional
 
 WHATSAPP_REMINDER_DAY_OFFSETS = (5, 7, 10, 60)
+_IST = timezone(timedelta(hours=5, minutes=30))
 
 
 def _coerce_anchor_date(due_date: Optional[str], created_at: Optional[datetime]) -> date:
     if due_date:
-        return date.fromisoformat(due_date)
+        return date.fromisoformat(due_date[:10])
     if created_at:
         return created_at.date()
-    return date.today()
+    return datetime.now(_IST).date()  # an Indian business day, not the server's UTC date
 
 
 def build_whatsapp_reminder_schedule(

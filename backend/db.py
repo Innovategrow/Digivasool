@@ -19,8 +19,9 @@ import os
 import re
 import sqlite3
 import threading
+from contextlib import contextmanager
 from contextvars import ContextVar
-from datetime import date, datetime
+from datetime import date, datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 from uuid import uuid4
 
@@ -33,6 +34,38 @@ BACKEND_DIR = os.path.dirname(os.path.abspath(__file__))
 # Serialises read-modify-write sequences (payment totals, account numbers,
 # idempotency checks) inside one server process.
 db_lock = threading.RLock()
+
+# ── Business dates are Indian dates ─────────────────────────────────────────
+# The server runs in UTC, but "today", receipts and day-wise totals must follow India time (UTC+5:30):
+# a payment collected at 01:00 IST belongs to that IST day, not to the previous UTC day.
+IST = timezone(timedelta(hours=5, minutes=30))
+
+
+def ist_now() -> datetime:
+    return datetime.now(IST)
+
+
+def ist_today() -> date:
+    return ist_now().date()
+
+
+def ist_date(value: Any) -> str:
+    """YYYY-MM-DD (India) of a stored date/timestamp. Timestamps with a zone are converted to IST; plain
+    dates and zone-less timestamps already carry the intended local date. Returns "" when unreadable."""
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return text[:10] if re.fullmatch(r"\d{4}-\d{2}-\d{2}", text[:10]) else ""
+    if parsed.tzinfo is not None:
+        parsed = parsed.astimezone(IST)
+    return parsed.date().isoformat()
+
+
+# Set while a store transaction is open in this request/thread: (store, connection, org).
+_active_tx: ContextVar[Optional[tuple]] = ContextVar("active_tx", default=None)
 
 
 # ── Tenant (organisation) context ────────────────────────────────────────────
@@ -115,9 +148,9 @@ class _DocRef:
 
     def set(self, data: Dict[str, Any], merge: bool = False):
         if merge:
-            current = self._store._read(self._org, self.collection_name, self.id) or {}
-            current.update(data)
-            data = current
+            # Upsert that keeps the fields not named in `data` (one atomic statement on Postgres)
+            self._store._merge(self._org, self.collection_name, self.id, data)
+            return
         self._store._write(self._org, self.collection_name, self.id, data)
 
     def create(self, data: Dict[str, Any]) -> bool:
@@ -125,12 +158,9 @@ class _DocRef:
         return self._store._create(self._org, self.collection_name, self.id, data)
 
     def update(self, data: Dict[str, Any]):
-        with self._store.lock:
-            current = self._store._read(self._org, self.collection_name, self.id)
-            if current is None:
-                raise KeyError(f"{self.collection_name}/{self.id} does not exist")
-            current.update(data)
-            self._store._write(self._org, self.collection_name, self.id, current)
+        """Change the named fields of an existing document; KeyError if it does not exist."""
+        if not self._store._update(self._org, self.collection_name, self.id, data):
+            raise KeyError(f"{self.collection_name}/{self.id} does not exist")
 
     def delete(self):
         self._store._delete(self._org, self.collection_name, self.id)
@@ -218,6 +248,25 @@ class SQLiteStore:
             " PRIMARY KEY (org_id, collection, id))"
         )
 
+    @contextmanager
+    def transaction(self, org: str):
+        """Every write inside commits together or not at all. Holds the store lock throughout."""
+        with self.lock:
+            if getattr(self, "_in_tx", False):     # nested: part of the outer transaction
+                yield
+                return
+            self._conn.execute("BEGIN IMMEDIATE")
+            self._in_tx = True
+            try:
+                yield
+            except BaseException:
+                self._conn.execute("ROLLBACK")
+                raise
+            else:
+                self._conn.execute("COMMIT")
+            finally:
+                self._in_tx = False
+
     def collection(self, name: str, org: Optional[str] = None) -> _Collection:
         return _Collection(self, org or get_current_org(), name)
 
@@ -244,6 +293,21 @@ class SQLiteStore:
                 (org, collection, doc_id, json.dumps(data, default=str)),
             )
             return cur.rowcount == 1
+
+    def _update(self, org: str, collection: str, doc_id: str, data: Dict[str, Any]) -> bool:
+        with self.lock:
+            current = self._read(org, collection, doc_id)
+            if current is None:
+                return False
+            current.update(data)
+            self._write(org, collection, doc_id, current)
+            return True
+
+    def _merge(self, org: str, collection: str, doc_id: str, data: Dict[str, Any]):
+        with self.lock:
+            current = self._read(org, collection, doc_id) or {}
+            current.update(data)
+            self._write(org, collection, doc_id, current)
 
     def _delete(self, org: str, collection: str, doc_id: str):
         with self.lock:
@@ -278,6 +342,9 @@ class PostgresStore:
         self._slots = threading.BoundedSemaphore(self.pool_size)
         self._idle: List[Any] = []
         self._idle_lock = threading.Lock()
+        # Same attribute the SQLite store has, for any caller that serialises on `store.lock`.
+        # Document updates themselves are single atomic statements (see _update/_merge).
+        self.lock = threading.RLock()
         conn = self._acquire()
         broken = True
         try:
@@ -376,6 +443,38 @@ class PostgresStore:
         self._release(conn)
         return True
 
+    @contextmanager
+    def transaction(self, org: str):
+        """Every statement for `org` inside this block runs on one connection in ONE database transaction, so
+        related writes (a payment row and the loan totals it changes) are saved together or not at all.
+        Statements for another organisation (e.g. identity lookups) still run separately."""
+        import psycopg
+
+        if not org:
+            raise OrgContextError("No organisation selected for this request")
+        active = _active_tx.get()
+        if active is not None and active[0] is self:
+            if active[2] != org:
+                raise OrgContextError("A transaction covers one organisation")
+            yield                                   # nested: part of the outer transaction
+            return
+        conn = self._acquire()
+        broken = True
+        try:
+            with conn.transaction():
+                conn.execute(
+                    "SELECT set_config('role', %s, true), set_config('app.org_id', %s, true)", (APP_ROLE, org))
+                token = _active_tx.set((self, conn, org))
+                try:
+                    yield
+                finally:
+                    _active_tx.reset(token)
+            broken = False
+        finally:
+            if broken:
+                broken = conn.closed or conn.info.transaction_status != psycopg.pq.TransactionStatus.IDLE
+            self._release(conn, broken)
+
     def _run(self, org: str, sql: str, params=(), fetch: Optional[str] = None):
         """Run one statement as APP_ROLE inside a transaction that carries the organisation context.
         Retries once on a dropped connection (Supabase pooler drops idle connections)."""
@@ -383,6 +482,14 @@ class PostgresStore:
 
         if not org:
             raise OrgContextError("No organisation selected for this request")
+        active = _active_tx.get()
+        if active is not None and active[0] is self and active[2] == org:
+            cur = active[1].execute(sql, params)     # inside transaction(): same connection, no retry
+            if fetch == "one":
+                return cur.fetchone()
+            if fetch == "all":
+                return cur.fetchall()
+            return cur.rowcount
         for attempt in (0, 1):
             conn = self._acquire()
             try:
@@ -439,6 +546,24 @@ class PostgresStore:
             (org, collection, doc_id, json.dumps(data, default=str)),
         )
         return n == 1
+
+    def _update(self, org: str, collection: str, doc_id: str, data: Dict[str, Any]) -> bool:
+        # One statement (jsonb || keeps every field not named in `data`), so two server processes
+        # updating different fields of the same document can never overwrite each other.
+        n = self._run(
+            org,
+            "UPDATE documents SET data = data || %s::jsonb WHERE org_id=%s AND collection=%s AND id=%s",
+            (json.dumps(data, default=str), org, collection, doc_id),
+        )
+        return n == 1
+
+    def _merge(self, org: str, collection: str, doc_id: str, data: Dict[str, Any]):
+        self._run(
+            org,
+            "INSERT INTO documents (org_id, collection, id, data) VALUES (%s, %s, %s, %s::jsonb) "
+            "ON CONFLICT (org_id, collection, id) DO UPDATE SET data = documents.data || EXCLUDED.data",
+            (org, collection, doc_id, json.dumps(data, default=str)),
+        )
 
     def _delete(self, org: str, collection: str, doc_id: str):
         self._run(org, "DELETE FROM documents WHERE org_id=%s AND collection=%s AND id=%s", (org, collection, doc_id))
@@ -590,6 +715,15 @@ def get_db_client(business: Optional[str] = None):
     return _ScopedClient(normalize_business(business) if business else get_current_business())
 
 
+@contextmanager
+def atomic(business: Optional[str] = None):
+    """Run the document writes inside as ONE transaction for the current organisation and book: they are all
+    saved or none are (a payment row is never left without the loan totals it changes)."""
+    store = _store(normalize_business(business) if business else get_current_business())
+    with store.transaction(get_current_org()):
+        yield
+
+
 def save_file(path: str, data: bytes, content_type: str = "application/octet-stream") -> bool:
     """Store an uploaded file in Supabase. Returns False on SQLite (caller saves to disk instead)."""
     store = _store("finance")
@@ -720,14 +854,14 @@ def get_dashboard_summary_db(collector_name: Optional[str] = None) -> Dict[str, 
     gave = [t for t in txs if t.get("type") == "GAVE"]
     got = [t for t in txs if t.get("type") == "GOT"]
 
-    today_str = date.today().isoformat()
+    today_str = ist_today().isoformat()
     today_collected = 0.0
     collector_totals: Dict[str, float] = {}
     for doc in db.collection("loan_payments").get():
         p = doc.to_dict()
         if collector_name and p.get("collector_name") != collector_name:
             continue
-        if (p.get("payment_date") or "").startswith(today_str):
+        if ist_date(p.get("payment_date")) == today_str:
             today_collected += p.get("amount", 0) or 0
         cn = p.get("collector_name")
         if cn:
@@ -787,11 +921,13 @@ def get_loan_payments_db(loan_id: str) -> List[Dict[str, Any]]:
     return sorted(rows, key=lambda x: x.get("payment_date", ""), reverse=True)
 
 
-def get_collector_payments_db(collector_name: Optional[str], loans: Optional[Dict[str, Dict[str, Any]]] = None) -> List[Dict[str, Any]]:
-    """Payments logged by one collector (or all payments when collector_name is None), newest first."""
+def get_collector_payments_db(collector_name: Optional[str], loans: Optional[Dict[str, Dict[str, Any]]] = None,
+                              membership_id: Optional[str] = None) -> List[Dict[str, Any]]:
+    """Payments logged by one collector (or all payments when collector_name is None), newest first. With
+    `membership_id`, payments are matched by the recorder's account; older payments without one by name."""
     db = get_db_client()
     query = db.collection("loan_payments")
-    if collector_name:
+    if collector_name and not membership_id:
         query = query.where("collector_name", "==", collector_name)
     if loans is None:
         loans = {d.id: d.to_dict() for d in db.collection("loans").get()}
@@ -799,6 +935,11 @@ def get_collector_payments_db(collector_name: Optional[str], loans: Optional[Dic
     for doc in query.get():
         p = doc.to_dict()
         p.setdefault("id", doc.id)
+        if membership_id:
+            mine = p.get("collector_membership_id") == membership_id or (
+                not p.get("collector_membership_id") and p.get("collector_name") == collector_name)
+            if not mine:
+                continue
         loan = loans.get(p.get("loan_id"))
         if loan:
             p["customer_name"] = loan.get("customer_name")
@@ -813,9 +954,13 @@ def get_collector_payments_db(collector_name: Optional[str], loans: Optional[Dic
 
 def _normalize_phone(raw: str) -> str:
     digits = "".join(ch for ch in (raw or "") if ch.isdigit())
-    # Treat "+91 98765 43210", "919876543210" and "9876543210" as the same number
-    if len(digits) == 12 and digits.startswith("91"):
+    # Treat "+91 98765 43210", "919876543210", "09876543210", "0091 98765 43210" and "9876543210" as the same number
+    if len(digits) == 14 and digits.startswith("0091"):
+        digits = digits[4:]
+    elif len(digits) == 12 and digits.startswith("91"):
         digits = digits[2:]
+    elif len(digits) == 11 and digits.startswith("0"):
+        digits = digits[1:]
     return digits
 
 

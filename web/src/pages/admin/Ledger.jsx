@@ -2,8 +2,10 @@ import { useEffect, useRef, useState } from 'react';
 import { useAppData } from '../../context/AppDataContext';
 import { useToast } from '../../components/Toast';
 import { newIdempotencyKey } from '../../utils/api';
+import { todayLocal } from '../../utils/dates';
 import { useLanguage } from '../../context/LanguageContext';
 import { CheckCircle, Clock, AlertTriangle, DollarSign, X, Calendar, CalendarDays, Landmark, ClipboardList } from 'lucide-react';
+import { useCanWrite } from '../../context/SubscriptionContext';
 
 function PayModal({ installment, onClose, onPay }) {
   const { t } = useLanguage();
@@ -18,10 +20,16 @@ function PayModal({ installment, onClose, onPay }) {
 
   async function confirm() {
     if (saving) return;
-    if (!(total >= 0) || Number.isNaN(total)) { setError('Enter a valid amount.'); return; }
+    const paid = Number(amount), fee = Number(penalty) || 0;
+    if (!(paid >= 0) || !(fee >= 0) || Number.isNaN(total)) { setError('Enter a valid amount.'); return; }
+    if (paid > installment.pendingAmount) {
+      setError(`₹${paid.toLocaleString('en-IN')} is more than the ₹${installment.pendingAmount.toLocaleString('en-IN')} still owed.`);
+      return;
+    }
     setSaving(true); setError('');
     try {
-      await onPay(installment, total, Number(penalty), method, keyRef.current);
+      // The late fee is sent separately: it is income on top of the loan and never reduces the balance
+      await onPay(installment, paid, fee, method, keyRef.current);
       onClose();
     } catch (err) {
       setError(err.message || 'Something went wrong. Please try again.');
@@ -91,15 +99,16 @@ export default function Ledger() {
   const [activeTab, setActiveTab] = useState('all');
   const [staffFilter, setStaffFilter] = useState('all');
   const [paying, setPaying] = useState(null);
+  const canWrite = useCanWrite();
 
   useEffect(() => { actions.refresh(); }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const today = new Date().toISOString().split('T')[0];
+  const today = todayLocal();
 
 
   const filtered = state.installments.filter(i => {
     const tabMatch = activeTab === 'all' ? (i.dueDate === today || i.status === 'overdue') : i.type === activeTab && (i.dueDate === today || i.status === 'overdue');
-    const staffMatch = staffFilter === 'all' || i.staff === staffFilter;
+    const staffMatch = staffFilter === 'all' || (i.collectors || []).includes(staffFilter);
     return tabMatch && staffMatch;
   });
 
@@ -107,17 +116,18 @@ export default function Ledger() {
   const totalCollected = filtered.filter(i => i.status !== 'unpaid' && i.status !== 'overdue').reduce((s, i) => s + i.paidAmount, 0);
   const collectPct = totalDue > 0 ? Math.round((totalCollected / totalDue) * 100) : 0;
 
-  const staffList = ['all', ...new Set(state.installments.map(i => i.staff))];
+  const staffList = ['all', ...new Set(state.installments.flatMap(i => i.collectors || []))];
 
   async function handlePay(installment, amount, penalty, method, idempotencyKey) {
     await actions.recordPayment({
       loanId: installment.loanId,
       amount,
+      penaltyAmount: penalty,
       method,
-      notes: penalty > 0 ? `Includes late fee ₹${penalty.toLocaleString()}` : 'Recorded from ledger',
+      notes: 'Recorded from ledger',
       idempotencyKey,
     });
-    showToast(`Payment of ₹${amount.toLocaleString()} recorded`);
+    showToast(`Payment of ₹${amount.toLocaleString('en-IN')} recorded` + (penalty > 0 ? ` + late fee ₹${penalty.toLocaleString('en-IN')}` : ''));
   }
 
   const TAB_CONFIG = [
@@ -215,7 +225,7 @@ export default function Ledger() {
                   <td data-label={t('tableStatus')}><span className={`badge ${sc.cls}`}>{sc.icon} {sc.label}</span></td>
                   <td data-label={t('tableStaff')} style={{ fontSize: 12, color: 'var(--text-2)' }}>{inst.staff}</td>
                   <td data-label={t('tableAction')}>
-                    {inst.status !== 'paid' && (
+                    {inst.status !== 'paid' && canWrite && (
                       <button className="btn btn-success btn-sm" onClick={() => setPaying(inst)}>
                         <DollarSign size={13} /> {t('collect')}
                       </button>

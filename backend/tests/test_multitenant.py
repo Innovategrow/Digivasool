@@ -312,7 +312,11 @@ def test_account_and_organisation_deletion_paths(api, orgs):
     assert api.c.post("/api/account/delete", headers=leaver).status_code == 200
     assert api.c.get("/api/loans/", headers=leaver).status_code == 401
     assert api.c.post("/api/organizations/request-deletion", headers=leaver).status_code in (401, 403)
-    r = api.c.post("/api/organizations/request-deletion", headers=h)
+    # the owner must type the organisation's name: a wrong or missing name locks nothing
+    assert api.c.post("/api/organizations/request-deletion", headers=h).status_code == 422
+    assert api.c.post("/api/organizations/request-deletion", headers=h, json={"confirm_name": "Zed"}).status_code == 400
+    assert api.c.get("/api/loans/", headers=h).status_code == 200
+    r = api.c.post("/api/organizations/request-deletion", headers=h, json={"confirm_name": " zed finance "})
     assert r.status_code == 200 and r.json()["status"] == "deletion_requested"
     assert api.c.get("/api/loans/", headers=h).status_code == 401                    # locked, nothing erased
     assert api.identity.get_org(zed["organization"]["id"])["status"] == "deletion_requested"

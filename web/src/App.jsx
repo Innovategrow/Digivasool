@@ -6,6 +6,7 @@ import { LanguageProvider, useLanguage } from './context/LanguageContext';
 import { PreviewProvider, usePreview } from './context/PreviewContext';
 import { SubscriptionProvider } from './context/SubscriptionContext';
 import SubscriptionBanner from './components/SubscriptionBanner';
+import ErrorBoundary from './components/ErrorBoundary';
 import { ToastProvider } from './components/Toast';
 import MoreSheet from './components/MoreSheet';
 import BottomSheet from './components/BottomSheet';
@@ -115,7 +116,7 @@ function MobileShell({ collectorMode = false }) {
   const { user } = useAuth();
   const { preview, exitPreview } = usePreview();
   const navigate = useNavigate();
-  const { derived, actions } = useAppData();
+  const { state, derived, actions } = useAppData();
   const { t } = useLanguage();
   const location = useLocation();
   const business = getBusiness();
@@ -234,7 +235,17 @@ function MobileShell({ collectorMode = false }) {
       )}
 
       <SubscriptionBanner />
+      {!collectorMode && state.error && (
+        // Without this the admin screens would quietly show ₹0 / "nothing due" when loading failed
+        <div className="form-alert" role="alert" style={{ margin: '8px 16px 0', display: 'flex', alignItems: 'center', gap: 10 }}>
+          <span style={{ flex: 1 }}>Could not load the latest data. {state.error}</span>
+          <button type="button" className="btn btn-secondary btn-sm" disabled={state.loading} onClick={() => actions.refresh()}>
+            {state.loading ? 'Loading…' : 'Retry'}
+          </button>
+        </div>
+      )}
       <main className="page-area">
+        <ErrorBoundary key={location.pathname}>
         <Suspense fallback={<ScreenLoader />}>
         <Routes>
           {!collectorMode ? (
@@ -266,6 +277,7 @@ function MobileShell({ collectorMode = false }) {
           )}
         </Routes>
         </Suspense>
+        </ErrorBoundary>
       </main>
 
       <nav className="bottom-nav" aria-label="Main navigation">
@@ -301,7 +313,7 @@ function AppRoutes() {
       } />
       <Route path="/my-loan" element={
         <ProtectedRoute roles={['borrower']} previewMode="borrower">
-          <div className="app-scroll"><Suspense fallback={<ScreenLoader />}><MyLoan /></Suspense></div>
+          <div className="app-scroll"><ErrorBoundary><Suspense fallback={<ScreenLoader />}><MyLoan /></Suspense></ErrorBoundary></div>
         </ProtectedRoute>
       } />
       <Route path="/collector/*" element={

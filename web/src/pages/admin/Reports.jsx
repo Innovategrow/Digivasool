@@ -3,6 +3,8 @@ import { useAppData, ZONES } from '../../context/AppDataContext';
 import { useLanguage } from '../../context/LanguageContext';
 import { apiFetch } from '../../utils/api';
 import { downloadReportPdf } from '../../utils/reportPdf';
+import { ymd } from '../../utils/dates';
+import { isNativeApp, saveFile } from '../../utils/saveFile';
 import { Download, FileText, PieChart, Inbox, ClipboardList, AlertCircle, CheckCircle2, BarChart3, TrendingUp, Wallet, Layers, MapPin, Target, Calendar, CalendarDays } from 'lucide-react';
 import {
   ResponsiveContainer, AreaChart, Area, BarChart, Bar, PieChart as RePieChart, Pie, Cell,
@@ -31,20 +33,20 @@ export default function Reports() {
   const showToast = (msg) => { setToast(msg); setTimeout(() => setToast(''), 3000); };
   const handleExport = async (type) => {
     if (type === 'PDF') {
-      const ok = downloadReportPdf({
-        loans: state.loans,
-        totals: { disbursed: derived.totalDisbursed, collected: derived.totalCollected, outstanding: derived.totalOutstanding, expenses: derived.totalExpenses },
-      });
-      return showToast(ok ? 'Choose "Save as PDF" in the print window' : 'Allow pop-ups to download the PDF');
+      try {
+        const ok = await downloadReportPdf({
+          loans: state.loans,
+          totals: { disbursed: derived.totalDisbursed, collected: derived.totalCollected, outstanding: derived.totalOutstanding, expenses: derived.totalExpenses },
+        });
+        if (isNativeApp()) return showToast('PDF ready to save or share');
+        return showToast(ok ? 'Choose "Save as PDF" in the print window' : 'Allow pop-ups to download the PDF');
+      } catch { return showToast('Could not create the PDF. Please try again.'); }
     }
     try {
       const res = await apiFetch('/api/reports/export.xlsx');
       if (!res.ok) throw new Error('Export failed');
-      const url = URL.createObjectURL(await res.blob());
-      const a = document.createElement('a');
-      a.href = url; a.download = `digivasool-report-${new Date().toISOString().slice(0, 10)}.xlsx`;
-      document.body.appendChild(a); a.click(); a.remove(); URL.revokeObjectURL(url);
-      showToast('Excel downloaded');
+      await saveFile({ fileName: `digivasool-report-${ymd()}.xlsx`, blob: await res.blob() });
+      showToast(isNativeApp() ? 'Excel ready to save or share' : 'Excel downloaded');
     } catch { showToast('Could not download the Excel file. Please try again.'); }
   };
 
@@ -82,8 +84,10 @@ export default function Reports() {
     }, {})
   );
 
-  const zoneData = ZONES
-    .map(z => ({ name: z, count: state.borrowers.filter(b => b.zone === z).length }))
+  // The built-in areas plus any area typed in when adding a borrower
+  const allZones = [...new Set([...ZONES, ...state.borrowers.map(b => (b.zone || '').trim()).filter(Boolean)])];
+  const zoneData = allZones
+    .map(z => ({ name: z, count: state.borrowers.filter(b => (b.zone || '').trim() === z).length }))
     .filter(z => z.count > 0);
 
   const collectorPerformanceData = state.staff
@@ -91,7 +95,9 @@ export default function Reports() {
     .map(s => ({ name: s.name, target: s.target, collected: s.collected }));
 
   // ── Monthly aggregation (collection, target, expenses, capital, disbursal) ─
-  const monthKey = (dateStr) => dateStr.slice(0, 7);
+  // Rows without a readable date are left out of the charts instead of crashing the whole screen
+  const validDay = (dateStr) => /^\d{4}-\d{2}-\d{2}/.test(String(dateStr || ''));
+  const monthKey = (dateStr) => String(dateStr).slice(0, 7);
   const monthLabel = (key) => new Date(`${key}-01`).toLocaleDateString('en', { month: 'short', year: 'numeric' });
   const monthlyMap = {};
   const ensureMonth = (key) => (monthlyMap[key] ||= { key, collected: 0, target: 0, expenses: 0, capital: 0, newLoans: 0, disbursed: 0 });
@@ -100,9 +106,9 @@ export default function Reports() {
     row.collected += c.amount;
     row.target += c.target;
   });
-  state.expenses.forEach(e => { ensureMonth(monthKey(e.date)).expenses += e.amount; });
-  state.capital.forEach(c => { ensureMonth(monthKey(c.date)).capital += c.amount; });
-  state.loans.forEach(l => {
+  state.expenses.filter(e => validDay(e.date)).forEach(e => { ensureMonth(monthKey(e.date)).expenses += e.amount; });
+  state.capital.filter(c => validDay(c.date)).forEach(c => { ensureMonth(monthKey(c.date)).capital += c.amount; });
+  state.loans.filter(l => validDay(l.startDate)).forEach(l => {
     const row = ensureMonth(monthKey(l.startDate));
     row.newLoans += 1;
     row.disbursed += l.principal;
@@ -124,7 +130,8 @@ export default function Reports() {
     d.setDate(d.getDate() + ((day === 0 ? -6 : 1) - day));
     return d;
   };
-  const weekKey = (dateStr) => weekStart(dateStr).toISOString().slice(0, 10);
+  // Local calendar date of the Monday (toISOString would be the UTC day: one day early in India)
+  const weekKey = (dateStr) => ymd(weekStart(String(dateStr).slice(0, 10)));
   const weekLabel = (key) => {
     const start = new Date(`${key}T00:00:00`);
     const end = new Date(start);
@@ -139,8 +146,8 @@ export default function Reports() {
     row.collected += c.amount;
     row.target += c.target;
   });
-  state.expenses.forEach(e => { ensureWeek(weekKey(e.date)).expenses += e.amount; });
-  state.loans.forEach(l => {
+  state.expenses.filter(e => validDay(e.date)).forEach(e => { ensureWeek(weekKey(e.date)).expenses += e.amount; });
+  state.loans.filter(l => validDay(l.startDate)).forEach(l => {
     const row = ensureWeek(weekKey(l.startDate));
     row.newLoans += 1;
     row.disbursed += l.principal;
@@ -330,7 +337,7 @@ export default function Reports() {
               <thead><tr><th>{t('dateLabel')}</th><th>{t('tableDay')}</th><th>{t('collectedLabel')}</th><th>{t('tableTarget')}</th><th>Not Paid</th><th>{t('tableAchievement')}</th></tr></thead>
               <tbody>
                 {collectionData.slice(-7).map((d, i) => {
-                  const pct = Math.round((d.amount / d.target) * 100);
+                  const pct = d.target > 0 ? Math.round((d.amount / d.target) * 100) : 0;
                   const notPaid = Math.max(d.target - d.amount, 0);
                   return (
                     <tr key={i}>

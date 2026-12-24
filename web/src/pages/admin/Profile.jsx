@@ -4,13 +4,70 @@ import { useLanguage } from '../../context/LanguageContext';
 import { useToast } from '../../components/Toast';
 import BottomSheet from '../../components/BottomSheet';
 import ConfirmDialog from '../../components/ConfirmDialog';
+import OtherOrgSheet from '../../components/OtherOrgSheet';
 import { apiFetch, readError } from '../../utils/api';
 import {
   User, LogOut, Clock, Smartphone, Building2, CheckCircle2, Repeat, ShieldCheck, FileText,
-  Trash2, ChevronRight, Check, UserMinus,
+  Trash2, ChevronRight, Check, UserMinus, IndianRupee, PlusCircle,
 } from 'lucide-react';
 
 const ROLE_LABEL = { OWNER: 'Owner', ADMIN: 'Admin', COLLECTOR: 'Collector', BORROWER: 'Borrower' };
+
+// Where THIS organisation's borrowers pay. Shown to them on "Pay now"; without a UPI ID no UPI payment is offered.
+function PaymentDetailsCard() {
+  const { showToast } = useToast();
+  const [form, setForm] = useState({ upi_id: '', payee_name: '', contact_phone: '' });
+  const [loaded, setLoaded] = useState(false);
+  const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    apiFetch('/api/organizations/current').then(r => (r.ok ? r.json() : null))
+      .then(org => { if (!cancelled && org?.payment_settings) setForm(org.payment_settings); })
+      .catch(() => {})
+      .finally(() => { if (!cancelled) setLoaded(true); });
+    return () => { cancelled = true; };
+  }, []);
+
+  const set = key => e => setForm(f => ({ ...f, [key]: e.target.value }));
+  const save = async () => {
+    setSaving(true);
+    try {
+      const res = await apiFetch('/api/organizations/payment-settings', { method: 'PUT', body: JSON.stringify(form) });
+      if (!res.ok) throw new Error(await readError(res));
+      setForm(await res.json());
+      showToast('Payment details saved');
+    } catch (err) { showToast(err.message, 'error'); } finally { setSaving(false); }
+  };
+
+  return (
+    <>
+      <div className="acct-section">Borrower payments</div>
+      <div className="card" style={{ padding: 16 }}>
+        <p className="acct-note" style={{ margin: '0 0 12px' }}>
+          Borrowers see these on “Pay now”. Leave the UPI ID empty to turn off UPI payments in the app.
+        </p>
+        <div className="form-group">
+          <label className="form-label" htmlFor="pay-upi">UPI ID</label>
+          <input id="pay-upi" className="form-input" placeholder="yourname@okaxis" autoComplete="off"
+            value={form.upi_id} onChange={set('upi_id')} />
+        </div>
+        <div className="form-group">
+          <label className="form-label" htmlFor="pay-name">Name shown to the borrower</label>
+          <input id="pay-name" className="form-input" maxLength={80} value={form.payee_name} onChange={set('payee_name')} />
+        </div>
+        <div className="form-group">
+          <label className="form-label" htmlFor="pay-phone">WhatsApp number for borrowers (optional)</label>
+          <input id="pay-phone" className="form-input" type="tel" inputMode="tel" placeholder="9876543210"
+            value={form.contact_phone} onChange={set('contact_phone')} />
+        </div>
+        <button type="button" className="btn btn-primary" style={{ width: '100%' }} disabled={!loaded || saving} onClick={save}>
+          <IndianRupee size={16} /> {saving ? 'Saving…' : 'Save payment details'}
+        </button>
+      </div>
+    </>
+  );
+}
 
 // Account: who you are, which organisation you are in, switching, legal, and the two deletion paths.
 export default function Profile() {
@@ -20,6 +77,7 @@ export default function Profile() {
   const [memberships, setMemberships] = useState([]);
   const [auditLogs, setAuditLogs] = useState([]);
   const [switchOpen, setSwitchOpen] = useState(false);
+  const [otherOpen, setOtherOpen] = useState(false);
   const [confirm, setConfirm] = useState(null);          // 'leave' | 'org'
   const [typed, setTyped] = useState('');
   const [busy, setBusy] = useState(false);
@@ -51,7 +109,9 @@ export default function Profile() {
   const doDelete = async () => {
     setBusy(true);
     try {
-      const res = await apiFetch(confirm === 'org' ? '/api/organizations/request-deletion' : '/api/account/delete', { method: 'POST' });
+      const res = confirm === 'org'
+        ? await apiFetch('/api/organizations/request-deletion', { method: 'POST', body: JSON.stringify({ confirm_name: typed.trim() }) })
+        : await apiFetch('/api/account/delete', { method: 'POST' });
       if (!res.ok) throw new Error(await readError(res));
       await logout();
     } catch (err) { showToast(err.message, 'error'); setBusy(false); closeConfirm(); }
@@ -97,14 +157,20 @@ export default function Profile() {
           </div>
         </div>
       </div>
-      {memberships.length > 1 && (
-        <div className="card acct-list" style={{ marginTop: 10 }}>
+      <div className="card acct-list" style={{ marginTop: 10 }}>
+        {memberships.length > 1 && (
           <button type="button" className="acct-item" onClick={() => setSwitchOpen(true)}>
             <Repeat size={20} /> Switch organisation <span className="acct-note" style={{ margin: '0 0 0 auto' }}>{memberships.length} available</span>
             <ChevronRight size={18} className="acct-chevron" style={{ marginLeft: 8 }} />
           </button>
-        </div>
-      )}
+        )}
+        <button type="button" className="acct-item" onClick={() => setOtherOpen(true)}>
+          <PlusCircle size={20} /> Join or start another organisation <ChevronRight size={18} className="acct-chevron" />
+        </button>
+      </div>
+      <OtherOrgSheet open={otherOpen} onClose={() => setOtherOpen(false)} />
+
+      {user.role === 'admin' && <PaymentDetailsCard />}
 
       <div className="acct-section">Privacy &amp; legal</div>
       <div className="card acct-list">

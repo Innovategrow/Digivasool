@@ -4,16 +4,39 @@ import { usePreview } from '../../context/PreviewContext';
 import { useAuth } from '../../context/AuthContext';
 import { apiFetch } from '../../utils/api';
 import { API_BASE_URL } from '../../config';
+import { parseLocalDate, todayLocal } from '../../utils/dates';
+import OtherOrgSheet from '../../components/OtherOrgSheet';
 import {
   LogOut, MessageCircle, CheckCircle2, Clock, AlertTriangle, RefreshCw,
   Banknote, Smartphone, Calendar, User, Phone, MapPin, Store, Shield,
   IndianRupee, X, Bell, Copy, Check,
 } from 'lucide-react';
 
-// Business payment details — update these for the live account
-const BUSINESS_UPI = 'vasoolpro@okhdfcbank';
-const BUSINESS_NAME = 'VasoolPro Finance';
-const BUSINESS_PHONE = '919876500000'; // WhatsApp number (with country code, no +)
+const DAY_MS = 86400000;
+
+// The next instalment day on or after today, by the same calendar rules as the admin's due list:
+// daily = every day after the start, weekly = every 7 days, monthly = the start's day of the month.
+function nextDueDate(loan) {
+  const start = parseLocalDate(loan.start_date);
+  const freq = loan.repayment_frequency || 'monthly';
+  if (!start || !['daily', 'weekly', 'monthly'].includes(freq)) return null;
+  const today = parseLocalDate(todayLocal());
+  let next = null;
+  if (freq === 'monthly') {
+    for (let k = 1; k < 1200 && !next; k++) {
+      const last = new Date(start.getFullYear(), start.getMonth() + k + 1, 0).getDate();
+      const d = new Date(start.getFullYear(), start.getMonth() + k, Math.min(start.getDate(), last));
+      if (d >= today) next = d;
+    }
+  } else {
+    const step = freq === 'daily' ? 1 : 7;
+    next = new Date(start);
+    next.setDate(next.getDate() + step);
+    while (next < today) next.setDate(next.getDate() + step);
+  }
+  const closing = parseLocalDate(loan.closing_date);
+  return closing && next && next > closing && closing >= today ? closing : next;   // never past the final due date
+}
 
 function maskAadhaar(a) {
   if (!a) return null;
@@ -29,9 +52,14 @@ function photoSrc(url) {
 }
 
 // ── Payment dialog: UPI deep-link + notify collector ──
-function PaymentModal({ loan, onClose }) {
+function PaymentModal({ loan, settings, onClose }) {
   const installAmt = loan.repayment_amount || 0;
   const pending = loan.pending_amount || 0;
+  // Where the money goes comes from THIS lender's settings. Without a UPI ID no UPI payment is offered at all.
+  const upiId = settings?.upi_id || '';
+  const payee = settings?.payee_name || 'Lender';
+  const contact = String(settings?.contact_phone || '').replace(/\D/g, '').slice(-10);
+  const reference = loan.account_number ? `Loan A/C ${loan.account_number}` : 'Loan repayment';
   const presets = [
     installAmt > 0 && { label: 'One Installment', value: installAmt },
     { label: 'Full Pending', value: pending },
@@ -39,12 +67,14 @@ function PaymentModal({ loan, onClose }) {
   const [amount, setAmount] = useState(presets[0]?.value || pending);
   const [copied, setCopied] = useState(false);
 
-  const upiUrl = `upi://pay?pa=${encodeURIComponent(BUSINESS_UPI)}&pn=${encodeURIComponent(BUSINESS_NAME)}&am=${amount}&cu=INR&tn=${encodeURIComponent('Loan ' + loan.id)}`;
-  const waMsg = encodeURIComponent(`Hi, I am ${loan.customer_name} (Loan ${loan.id}). I would like to pay ₹${Number(amount).toLocaleString()} towards my loan. Please guide me.`);
-  const waUrl = `https://wa.me/${BUSINESS_PHONE}?text=${waMsg}`;
+  const upiUrl = upiId
+    ? `upi://pay?pa=${encodeURIComponent(upiId)}&pn=${encodeURIComponent(payee)}&am=${Number(amount).toFixed(2)}&cu=INR&tn=${encodeURIComponent(reference)}`
+    : '';
+  const waMsg = encodeURIComponent(`Hi, I am ${loan.customer_name} (${reference}). I would like to pay ₹${Number(amount).toLocaleString('en-IN')} towards my loan. Please guide me.`);
+  const waUrl = contact ? `https://wa.me/91${contact}?text=${waMsg}` : '';
 
   const copyUpi = () => {
-    navigator.clipboard?.writeText(BUSINESS_UPI).then(() => {
+    navigator.clipboard?.writeText(upiId).then(() => {
       setCopied(true);
       setTimeout(() => setCopied(false), 1800);
     });
@@ -77,27 +107,37 @@ function PaymentModal({ loan, onClose }) {
         <div className="form-group">
           <label className="form-label">Custom amount (₹)</label>
           <input className="form-input" type="number" min="1" max={pending} value={amount}
-            onChange={e => setAmount(Math.max(0, Number(e.target.value)))} />
+            onChange={e => setAmount(Math.min(pending, Math.max(0, Number(e.target.value))))} />
         </div>
 
-        <a href={upiUrl} className="btn btn-primary w-full" style={{ justifyContent: 'center', marginBottom: 10 }}>
-          <Smartphone size={16} /> Pay ₹{Number(amount).toLocaleString()} via UPI
-        </a>
-
-        <div onClick={copyUpi} className="card-hover" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, padding: '10px 14px', borderRadius: 12, background: 'var(--surface-2)', border: '1px solid var(--border)', cursor: 'pointer', marginBottom: 10 }}>
-          <div>
-            <div style={{ fontSize: 11, color: 'var(--text-2)' }}>UPI ID</div>
-            <div style={{ fontWeight: 700, fontSize: 14, fontFamily: 'var(--mono)' }}>{BUSINESS_UPI}</div>
+        {upiId ? (
+          <>
+            <a href={Number(amount) > 0 ? upiUrl : undefined} aria-disabled={!(Number(amount) > 0)}
+              className="btn btn-primary w-full" style={{ justifyContent: 'center', marginBottom: 10, opacity: Number(amount) > 0 ? 1 : 0.5 }}>
+              <Smartphone size={16} /> Pay ₹{Number(amount).toLocaleString('en-IN')} to {payee} via UPI
+            </a>
+            <div onClick={copyUpi} className="card-hover" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, padding: '10px 14px', borderRadius: 12, background: 'var(--surface-2)', border: '1px solid var(--border)', cursor: 'pointer', marginBottom: 10 }}>
+              <div>
+                <div style={{ fontSize: 11, color: 'var(--text-2)' }}>UPI ID</div>
+                <div style={{ fontWeight: 700, fontSize: 14, fontFamily: 'var(--mono)' }}>{upiId}</div>
+              </div>
+              {copied ? <Check size={16} style={{ color: 'var(--green)' }} /> : <Copy size={16} style={{ color: 'var(--text-2)' }} />}
+            </div>
+          </>
+        ) : (
+          <div style={{ padding: '12px 14px', borderRadius: 12, background: 'var(--surface-2)', border: '1px solid var(--border)', fontSize: 13, marginBottom: 10 }}>
+            Your lender has not added UPI payment details yet. Please pay your collector in cash when they visit, or ask your lender how to pay online.
           </div>
-          {copied ? <Check size={16} style={{ color: 'var(--green)' }} /> : <Copy size={16} style={{ color: 'var(--text-2)' }} />}
-        </div>
+        )}
 
-        <a href={waUrl} target="_blank" rel="noreferrer" className="btn btn-secondary w-full" style={{ justifyContent: 'center' }}>
-          <MessageCircle size={16} style={{ color: '#25D366' }} /> Notify I'll Pay Cash
-        </a>
+        {waUrl && (
+          <a href={waUrl} target="_blank" rel="noreferrer" className="btn btn-secondary w-full" style={{ justifyContent: 'center' }}>
+            <MessageCircle size={16} style={{ color: '#25D366' }} /> Message {payee} on WhatsApp
+          </a>
+        )}
 
         <p style={{ fontSize: 11, color: 'var(--text-3)', textAlign: 'center', marginTop: 12 }}>
-          UPI opens your payment app on mobile. Cash payments are collected by your agent.
+          {upiId ? 'A UPI payment appears in your history once your lender records it. ' : ''}Cash payments are collected by your agent.
         </p>
       </div>
     </div>
@@ -111,6 +151,8 @@ export default function MyLoan() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [payFor, setPayFor] = useState(null); // loan to pay
+  const [paySettings, setPaySettings] = useState(null); // this lender's UPI / WhatsApp details
+  const [otherOpen, setOtherOpen] = useState(false);
   // Admin preview: the admin stays the signed-in user (same token, same role); only the displayed borrower changes.
   // Real borrowers always see their own loans, chosen by the server from their phone number.
   const isAdmin = user.role === 'admin';
@@ -121,6 +163,14 @@ export default function MyLoan() {
   const lookupKey = isAdmin ? (picked ? (picked.phone || picked.name) : '') : user.name;
 
   const backToAdmin = () => { const to = preview?.returnPath || '/'; exitPreview(); navigate(to); };
+
+  useEffect(() => {
+    let cancelled = false;
+    apiFetch('/api/organizations/current').then(r => (r.ok ? r.json() : null))
+      .then(org => { if (!cancelled && org) setPaySettings(org.payment_settings || null); })
+      .catch(() => {});
+    return () => { cancelled = true; };
+  }, []);
 
   useEffect(() => {
     if (!isAdmin) return;
@@ -149,7 +199,8 @@ export default function MyLoan() {
         const paymentMap = {};
         await Promise.all(data.map(async loan => {
           try {
-            const r = await apiFetch(`/api/loans/${loan.id}/payments`);
+            // a borrower's loans can be in different books: ask the loan's own book
+            const r = await apiFetch(`/api/loans/${loan.id}/payments`, loan.book ? { headers: { 'X-Business': loan.book } } : undefined);
             paymentMap[loan.id] = r.ok ? await r.json() : [];
           } catch { paymentMap[loan.id] = []; }
         }));
@@ -265,38 +316,29 @@ export default function MyLoan() {
         </div>
 
         {loans.map(loan => {
-          const progress = Math.min((loan.collected_amount / loan.due_amount) * 100, 100);
+          const dueTotal = Number(loan.due_amount) || 0;
+          const progress = dueTotal > 0 ? Math.min((Number(loan.collected_amount) / dueTotal) * 100, 100) : 0;
           const isSettled = loan.status === 'closed' || loan.pending_amount <= 0;
           const loanPayments = payments[loan.id] || [];
           const freq = loan.repayment_frequency || 'monthly';
           const installAmt = loan.repayment_amount || 0;
 
-          const getNextDue = () => {
-            if (!loan.start_date) return null;
-            const now = new Date();
-            const start = new Date(loan.start_date);
-            const diffs = { daily: 1, weekly: 7, monthly: 30 };
-            const gap = diffs[freq];
-            if (!gap) return null;
-            let next = new Date(start);
-            while (next <= now) next.setDate(next.getDate() + gap);
-            return next;
-          };
-          const nextDueDate = getNextDue();
-          const nextDue = nextDueDate?.toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' });
+          const nextDay = nextDueDate(loan);
+          const nextDue = nextDay?.toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' });
 
-          // ── Alert computation ──
-          const closing = loan.closing_date ? new Date(loan.closing_date) : null;
-          const now = new Date();
-          const daysToClose = closing ? Math.ceil((closing - now) / 86400000) : null;
-          const daysToNext = nextDueDate ? Math.ceil((nextDueDate - now) / 86400000) : null;
+          // ── Alert computation (whole local days) ──
+          const today = parseLocalDate(todayLocal());
+          const closing = parseLocalDate(loan.closing_date);
+          const daysToClose = closing ? Math.round((closing - today) / DAY_MS) : null;
+          const daysToNext = nextDay ? Math.round((nextDay - today) / DAY_MS) : null;
           let alert = null;
           if (isSettled) {
             alert = { type: 'success', icon: <CheckCircle2 size={18} />, msg: 'Your loan is fully paid. Thank you!' };
           } else if (closing && daysToClose < 0) {
-            alert = { type: 'danger', icon: <AlertTriangle size={18} />, msg: `Overdue by ${Math.abs(daysToClose)} day(s). Please pay ₹${loan.pending_amount.toLocaleString()} now.` };
+            alert = { type: 'danger', icon: <AlertTriangle size={18} />, msg: `Overdue by ${Math.abs(daysToClose)} day${Math.abs(daysToClose) === 1 ? '' : 's'}. Please pay ₹${loan.pending_amount.toLocaleString('en-IN')} now.` };
           } else if (daysToNext !== null && daysToNext <= 3) {
-            alert = { type: 'warn', icon: <Bell size={18} />, msg: `Payment of ₹${installAmt > 0 ? installAmt.toLocaleString() : loan.pending_amount.toLocaleString()} due ${daysToNext <= 0 ? 'today' : `in ${daysToNext} day(s)`}.` };
+            const owed = installAmt > 0 ? Math.min(installAmt, loan.pending_amount) : loan.pending_amount;
+            alert = { type: 'warn', icon: <Bell size={18} />, msg: `Payment of ₹${owed.toLocaleString('en-IN')} due ${daysToNext <= 0 ? 'today' : daysToNext === 1 ? 'tomorrow' : `in ${daysToNext} days`}.` };
           } else if (nextDue) {
             alert = { type: 'info', icon: <Calendar size={18} />, msg: `Next payment due on ${nextDue}.` };
           }
@@ -348,7 +390,13 @@ export default function MyLoan() {
                   <div style={{ width: `${progress}%`, height: '100%', background: isSettled ? 'var(--positive)' : 'linear-gradient(to right, var(--brand), var(--positive))', transition: 'width 0.6s ease', borderRadius: '5px' }} />
                 </div>
                 <div style={{ fontSize: '12px', color: 'var(--text-muted)' }}>
-                  Total: ₹{loan.due_amount.toLocaleString()} (Loan ₹{loan.loan_amount.toLocaleString()} + Interest ₹{(loan.monthly_interest_amount || 0).toLocaleString()})
+                  {/* Charges are usually taken out when the loan is given, so they are NOT added to the total */}
+                  Total to repay: ₹{dueTotal.toLocaleString('en-IN')}
+                  {dueTotal > (loan.loan_amount || 0)
+                    ? ` (loan ₹${(loan.loan_amount || 0).toLocaleString('en-IN')} + charges ₹${(dueTotal - (loan.loan_amount || 0)).toLocaleString('en-IN')})`
+                    : (loan.monthly_interest_amount || 0) > 0
+                      ? ` (charges of ₹${loan.monthly_interest_amount.toLocaleString('en-IN')} were deducted when the loan was given)`
+                      : ''}
                 </div>
               </div>
 
@@ -402,7 +450,10 @@ export default function MyLoan() {
                               {p.notes && ` · ${p.notes}`}
                             </div>
                           </div>
-                          <div className="text-green" style={{ fontWeight: 800, fontSize: '15px' }}>+₹{p.amount.toLocaleString()}</div>
+                          <div className="text-green" style={{ fontWeight: 800, fontSize: '15px', textAlign: 'right' }}>
+                            {p.amount > 0 ? `+₹${p.amount.toLocaleString('en-IN')}` : 'Not paid'}
+                            {p.penalty_amount > 0 && <div style={{ fontSize: 11, fontWeight: 600, color: 'var(--text-muted)' }}>+ ₹{p.penalty_amount.toLocaleString('en-IN')} late fee</div>}
+                          </div>
                         </div>
                       );
                     })}
@@ -425,8 +476,8 @@ export default function MyLoan() {
                   <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
                     {loan.reminder_schedule.map((rm, i) => {
                       const isSent = rm.status === 'sent';
-                      const date = new Date(rm.scheduled_for);
-                      const isPast = date < new Date();
+                      const date = parseLocalDate(rm.scheduled_for) || new Date(rm.scheduled_for);
+                      const isPast = date < parseLocalDate(todayLocal());
                       return (
                         <div key={i} style={{ display: 'flex', alignItems: 'center', gap: '12px', padding: '10px 14px', borderRadius: '12px', background: isSent ? 'var(--positive-soft)' : isPast ? 'var(--surface-raised)' : 'var(--background)', border: `1px solid ${isSent ? 'rgba(16,185,129,0.3)' : 'var(--border)'}` }}>
                           {isSent ? <CheckCircle2 size={18} style={{ color: 'var(--positive)', flexShrink: 0 }} /> : <Clock size={18} style={{ color: isPast ? 'var(--text-muted)' : 'var(--brand)', flexShrink: 0 }} />}
@@ -448,7 +499,15 @@ export default function MyLoan() {
         })}
       </div>
 
-      {payFor && <PaymentModal loan={payFor} onClose={() => setPayFor(null)} />}
+      {!isAdmin && (
+        <div style={{ maxWidth: 500, margin: '0 auto', padding: '0 20px', textAlign: 'center' }}>
+          <button type="button" className="login-link" onClick={() => setOtherOpen(true)}>
+            Work for a finance business, or running your own? Join or start an organisation
+          </button>
+          <OtherOrgSheet open={otherOpen} onClose={() => setOtherOpen(false)} />
+        </div>
+      )}
+      {payFor && <PaymentModal loan={payFor} settings={paySettings} onClose={() => setPayFor(null)} />}
     </div>
   );
 }

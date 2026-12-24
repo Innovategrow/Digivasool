@@ -214,10 +214,30 @@ def release_token(claims: Dict[str, Any]):
         _db().collection("used_tokens").document(f"register:{key}").delete()
 
 
-def set_org_status(org_id: str, status: str):
+def set_org_status(org_id: str, status: str, **extra):
     with platform_scope():
-        _db().collection("organizations").document(org_id).update({"status": status, "updated_at": _now()})
+        _db().collection("organizations").document(org_id).update({"status": status, "updated_at": _now(), **extra})
     _cache.clear()
+
+
+# Borrowers have no membership row, so "log out everywhere" for a borrower is a per (organisation, phone) time.
+def revoke_borrower_sessions(org_id: str, phone: str):
+    with platform_scope():
+        _db().collection("borrower_sessions").document(f"{org_id}:{phone_key(phone)}").set(
+            {"org_id": org_id, "phone_key": phone_key(phone), "revoked_before": time.time()})
+    _cache.clear()
+
+
+def _borrower_revoked_before(org_id: str, phone: str) -> float:
+    with platform_scope():
+        snap = _db().collection("borrower_sessions").document(f"{org_id}:{phone_key(phone)}").get()
+    return float((snap.to_dict() or {}).get("revoked_before", 0)) if snap.exists else 0.0
+
+
+def set_org_payment_settings(org_id: str, settings: Dict[str, Any]):
+    """How this organisation's borrowers pay it (UPI ID, payee name, WhatsApp number), set by its admins."""
+    with platform_scope():
+        _db().collection("organizations").document(org_id).update({"payment_settings": settings, "updated_at": _now()})
 
 
 # ── users & memberships ─────────────────────────────────────────────────────
@@ -260,6 +280,9 @@ def add_membership(org_id: str, phone: str, name: str, role: str, created_by: st
             return existing
         # already there: reactivate if removed, never silently downgrade an existing higher role
         keep_role = role if _RANK[role] > _RANK.get(existing.get("role"), 0) or existing.get("status") != "active" else existing["role"]
+        if existing.get("status") != "active":
+            # Coming back after removal: sessions from before the removal must stay dead
+            existing["sessions_revoked_before"] = time.time()
         existing.update({"status": "active", "role": keep_role, "name": record["name"], "updated_at": _now()})
         ref.set(existing)
     _cache.pop(mid, None)
@@ -367,13 +390,68 @@ def _loans_for_phone_in_org(org_id: str, phone: str) -> List[Dict[str, Any]]:
     return found
 
 
-def borrower_memberships_for_phone(phone: str) -> List[Dict[str, Any]]:
-    """Organisations that hold a live loan for this phone. Scans every active organisation."""
-    out = []
+# Phone -> organisations holding a loan for it, so a borrower's login looks in those organisations only instead
+# of scanning every organisation's loans. Built from one full scan the first time a phone is seen, updated
+# whenever a loan is saved with that phone (note_borrower_phone), and rebuilt daily so nothing can be missed.
+BORROWER_INDEX = "borrower_index"
+BORROWER_INDEX_TTL = 24 * 3600
+
+
+def _borrower_index_doc(key: str) -> Optional[Dict[str, Any]]:
+    with platform_scope():
+        snap = _db().collection(BORROWER_INDEX).document(key).get()
+    if not snap.exists:
+        return None
+    doc = snap.to_dict() or {}
+    return doc if time.time() - float(doc.get("built_at", 0)) <= BORROWER_INDEX_TTL else None
+
+
+def _build_borrower_index(phone: str) -> Dict[str, List[Dict[str, Any]]]:
+    """Full scan: {org_id: live loans for this phone}. Stores the organisation list as the phone's index."""
+    found = {}
     for org in list_orgs():
         loans = _loans_for_phone_in_org(org["id"], phone)
         if loans:
-            out.append({"id": f"{org['id']}:{phone_key(phone)}:borrower", "org_id": org["id"],
+            found[org["id"]] = loans
+    with platform_scope():
+        _db().collection(BORROWER_INDEX).document(phone_key(phone)).set({"orgs": list(found), "built_at": time.time()})
+    return found
+
+
+def note_borrower_phone(org_id: str, phone: str):
+    """A loan for `phone` was saved in `org_id`: make sure the borrower's next login finds that organisation."""
+    key = phone_key(phone)
+    if not key or not org_id:
+        return
+    with db_lock:
+        doc = _borrower_index_doc(key)
+        if doc is None:
+            _build_borrower_index(phone)          # the loan is already saved, so the scan includes it
+            return
+        if org_id not in doc.get("orgs", []):
+            with platform_scope():
+                _db().collection(BORROWER_INDEX).document(key).set(
+                    {"orgs": [*doc.get("orgs", []), org_id], "built_at": doc.get("built_at", time.time())})
+
+
+def borrower_memberships_for_phone(phone: str) -> List[Dict[str, Any]]:
+    """Organisations that hold a live loan for this phone (looked up through the borrower index)."""
+    key = phone_key(phone)
+    if not key:
+        return []
+    doc = _borrower_index_doc(key)
+    if doc is None:
+        candidates = _build_borrower_index(phone)
+    else:
+        candidates = {oid: None for oid in doc.get("orgs", [])}
+    out = []
+    for oid, loans in candidates.items():
+        org = get_org(oid)
+        if not org or org.get("status") != "active":
+            continue
+        loans = loans if loans is not None else _loans_for_phone_in_org(oid, phone)   # a stale entry is harmless
+        if loans:
+            out.append({"id": f"{oid}:{key}:borrower", "org_id": oid,
                         "organization_name": org["organization_name"], "role": BORROWER,
                         "name": loans[0].get("customer_name", ""), "phone": phone, "business": loans[0]["_book"]})
     return out
@@ -405,7 +483,9 @@ def membership_state(claims: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         if not org or org.get("status") != "active":
             state = {"ok": False}
         elif claims.get("role") == "borrower":
-            state = {"ok": bool(_loans_for_phone_in_org(org_id, claims.get("phone_number", ""))), "revoked_before": 0, "role": BORROWER}
+            phone = claims.get("phone_number", "")
+            state = {"ok": bool(_loans_for_phone_in_org(org_id, phone)),
+                     "revoked_before": _borrower_revoked_before(org_id, phone), "role": BORROWER}
         else:
             m = get_membership(mid)
             state = {"ok": bool(m and m.get("status") == "active" and m.get("org_id") == org_id

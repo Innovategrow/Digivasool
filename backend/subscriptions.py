@@ -381,8 +381,12 @@ def _public_payment(p: Dict[str, Any]) -> Dict[str, Any]:
 def create_payment_order(org_id: str, plan_type: str, actor: str) -> Dict[str, Any]:
     """Step 1 of checkout. The price comes from the server's plan, never from the client."""
     sub = get_subscription(org_id)
-    if evaluate(sub)["state"] == "exempt":
+    state = evaluate(sub)["state"]
+    if state == "exempt":
         raise SubscriptionError(400, "Your organisation has lifetime free access, so no payment is needed.")
+    if state == "grandfathered":
+        # Paying would turn open-ended access into a fixed 30/365-day plan that later locks the organisation
+        raise SubscriptionError(400, "Your organisation already has full access with no end date, so no payment is needed.")
     if not razorpay.configured():
         raise SubscriptionError(503, "Online payments are not set up yet. Please contact support.", code="payments_not_configured")
     plan = get_plan(plan_type)

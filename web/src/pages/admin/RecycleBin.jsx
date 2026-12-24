@@ -1,19 +1,25 @@
 import { useEffect, useState } from 'react';
 import { Trash2, RotateCcw, XCircle } from 'lucide-react';
-import { apiFetch } from '../../utils/api';
+import { apiFetch, readError } from '../../utils/api';
+import { useCanWrite, READ_ONLY_HINT } from '../../context/SubscriptionContext';
 
 const money = value => `₹${Math.round(Number(value) || 0).toLocaleString('en-IN')}`;
 
 export default function RecycleBin() {
   const [loans, setLoans] = useState([]);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState('');
   const [busyId, setBusyId] = useState(null);
+  const canWrite = useCanWrite();
 
   useEffect(() => {
     apiFetch('/api/loans/deleted')
-      .then(r => r.json())
+      .then(async r => {
+        if (!r.ok) throw new Error(await readError(r, 'Could not load the recycle bin.'));
+        return r.json();
+      })
       .then(data => setLoans(Array.isArray(data) ? data : []))
-      .catch(console.error)
+      .catch(err => setLoadError(err.message || 'Could not load the recycle bin.'))   // never pretend it is empty
       .finally(() => setLoading(false));
   }, []);
 
@@ -63,6 +69,11 @@ export default function RecycleBin() {
           <div className="customer-skeleton-list">
             {Array.from({ length: 3 }).map((_, i) => <div key={i} className="skeleton customer-skeleton-row" />)}
           </div>
+        ) : loadError ? (
+          <div className="empty-state" role="alert">
+            <div className="empty-title">{loadError}</div>
+            <button type="button" className="btn btn-secondary" onClick={() => window.location.reload()}>Try again</button>
+          </div>
         ) : loans.length === 0 ? (
           <div className="empty-state">
             <div className="empty-icon"><Trash2 size={36} /></div>
@@ -82,10 +93,10 @@ export default function RecycleBin() {
                   </span>
                 </div>
                 <div className="recycle-bin-actions">
-                  <button className="btn btn-secondary" disabled={busyId === loan.id} onClick={() => restoreLoan(loan)}>
+                  <button className="btn btn-secondary" disabled={busyId === loan.id || !canWrite} title={canWrite ? undefined : READ_ONLY_HINT} onClick={() => restoreLoan(loan)}>
                     <RotateCcw size={14} /> Restore
                   </button>
-                  <button className="btn btn-danger" disabled={busyId === loan.id} onClick={() => deleteForever(loan)}>
+                  <button className="btn btn-danger" disabled={busyId === loan.id || !canWrite} title={canWrite ? undefined : READ_ONLY_HINT} onClick={() => deleteForever(loan)}>
                     <XCircle size={14} /> Delete Forever
                   </button>
                 </div>

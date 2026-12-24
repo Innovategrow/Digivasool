@@ -1,4 +1,5 @@
 import { apiFetch } from './api';
+import { isNativeApp, printOrSavePdf } from './saveFile';
 
 // Builds a printable borrower agreement and opens the browser's print dialog,
 // where "Save as PDF" downloads it. Done this way (rather than a PDF library)
@@ -8,10 +9,14 @@ const inr = (v) => '₹' + Number(v || 0).toLocaleString('en-IN');
 const fmtDate = (v) => { const d = new Date(v); return isNaN(d) ? (v || '-') : d.toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' }); };
 
 export async function downloadBorrowerPdf(loan, t) {
-  // Open the tab right away (inside the click) so popup blockers allow it, then fill it in.
-  const w = window.open('', '_blank');
-  if (!w) return false;
-  w.document.write('<p style="font-family:sans-serif;padding:24px">Preparing agreement…</p>');
+  // In a browser, open the tab right away (inside the click) so popup blockers allow it, then fill it in.
+  // In the Android app a PDF file is made instead and handed to the share sheet.
+  const w = isNativeApp() ? null : window.open('', '_blank');
+  if (!isNativeApp() && !w) {
+    window.alert('Please allow pop-ups for this site to download the PDF.');
+    return false;
+  }
+  w?.document.write('<p style="font-family:sans-serif;padding:24px">Preparing agreement…</p>');
   // The loan list only carries a thumbnail; fetch the full-size photo and signature for the printout.
   if (loan.id && (loan.has_photo || loan.has_signature) && !(loan.photo_url && loan.signature_url)) {
     try {
@@ -80,6 +85,10 @@ ${(loan.photo_url || loan.photo_thumb) ? `<img class="photo" src="${esc(loan.pho
 <script>window.onload=()=>setTimeout(()=>window.print(),300)</script>
 </body></html>`;
 
-  w.document.open(); w.document.write(html); w.document.close();
-  return true;
+  try {
+    return await printOrSavePdf({ html, win: w, fileName: `Agreement-${loan.account_number || loan.id || 'borrower'}.pdf` });
+  } catch (err) {
+    window.alert(`Could not create the PDF. ${err?.message || ''}`);
+    return false;
+  }
 }

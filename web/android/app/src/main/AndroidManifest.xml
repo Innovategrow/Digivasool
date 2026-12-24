@@ -38,4 +38,8 @@
     <!-- Permissions -->
 
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- The borrower photo / payment-proof camera (getUserMedia in the WebView) needs this declared,
+         otherwise Android refuses the runtime request and the camera always reports "permission denied". -->
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-feature android:name="android.hardware.camera" android:required="false" />
 </manifest>

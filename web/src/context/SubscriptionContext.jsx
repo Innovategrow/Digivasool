@@ -43,3 +43,9 @@ export function SubscriptionProvider({ children }) {
 
 // eslint-disable-next-line react-refresh/only-export-components
 export const useSubscription = () => useContext(SubscriptionContext);
+
+// False while the trial / subscription has ended: the server refuses every change then, so screens hide or
+// disable their "change" buttons instead of letting people fill a form that will be refused.
+// eslint-disable-next-line react-refresh/only-export-components
+export const useCanWrite = () => !useContext(SubscriptionContext).readOnly;
+export const READ_ONLY_HINT = 'View-only: the subscription has ended. Renew it to make changes.';
